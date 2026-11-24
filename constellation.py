@@ -73,12 +73,8 @@ class constellation:
         # (see the description at the top of this file)
 
         # the Orekit classes are imported here and not at the top of the
-        # file, so that importing this module does not need a running JVM.
-        # orekit_setup gives PositionAngle under the same name for every
-        # supported Orekit version (it is PositionAngleType on Orekit 12+)
-        import orekit_setup
-        from org.orekit.orbits import KeplerianOrbit
-        PositionAngle = orekit_setup.PositionAngle
+        # file, so that importing this module does not need a running JVM
+        from org.orekit.orbits import KeplerianOrbit, PositionAngleType
 
         # Loads Walker constellation parameters
         self.s = int(round(float(config[4])))
@@ -95,5 +91,5 @@ class constellation:
                 walker_elements(config)):
             self.initialOrbit[index] = KeplerianOrbit(
                 float(a), float(e), float(i), float(aop), float(raan),
-                float(meanAnomaly), PositionAngle.MEAN, moon.inertialFrame,
+                float(meanAnomaly), PositionAngleType.MEAN, moon.inertialFrame,
                 initialDate, moon.mu)

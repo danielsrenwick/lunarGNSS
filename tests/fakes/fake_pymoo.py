@@ -1,19 +1,49 @@
-"""Fake of the small part of pymoo 0.4.2.2 that dataPrep.py uses.
+"""Fake of the small part of pymoo 0.6.2 that main.py and dataPrep.py use.
 
-The tests must not need a real pymoo, so this module copies the PBI
-(penalty-based boundary intersection) decomposition of pymoo 0.4.2.2
-line for line. The original code is in these files of the pymoo 0.4.2.2
-source distribution:
+The unit tests must not need a real pymoo, so this module copies or mirrors
+the parts of pymoo 0.6.2 that the code uses. tests/test_main.py and
+tests/test_dataprep.py also have tests that use the real pymoo 0.6 (when it
+is installed) to check that this fake agrees with it.
 
-    pymoo/factory.py                 get_decomposition, get_decomposition_options
-    pymoo/model/decomposition.py     Decomposition.do
-    pymoo/decomposition/pbi.py       PBI._do
-    pymoo/decomposition/util.py      calc_distance_to_weights
-    pymoo/util/misc.py               at_least_2d_array, to_1d_array_if_possible
+1. The PBI (penalty-based boundary intersection) decomposition, copied line
+   for line from these files of pymoo 0.6.2:
 
-It also holds FakeRun and FakeResult, small picklable stand-ins for a
-pymoo algorithm object and the Result that its result() method returns.
-They are used to write synthetic generation files for load_generations.
+       pymoo/core/decomposition.py              Decomposition.do
+       pymoo/decomposition/pbi.py               PBI._do
+       pymoo/functions/standard/decomposition.py
+                                                calc_distance_to_weights
+       pymoo/util/misc.py                       at_least_2d_array,
+                                                to_1d_array_if_possible
+
+   (The Cython version in pymoo/functions/compiled/ gives the same values.)
+
+2. Stand-ins for the optimiser classes that main.py uses. They record their
+   arguments, with the same names and defaults as pymoo 0.6.2:
+
+       pymoo/core/problem.py                    Problem
+       pymoo/core/repair.py                     Repair
+       pymoo/algorithms/moo/ctaea.py            CTAEA, RestrictedMating,
+                                                comp_by_cv_dom_then_random
+       pymoo/operators/sampling/rnd.py          FloatRandomSampling
+       pymoo/operators/crossover/sbx.py         SBX
+       pymoo/operators/mutation/pm.py           PM
+       pymoo/util/ref_dirs/__init__.py          get_reference_directions
+       pymoo/termination/ftol.py                MultiObjectiveSpaceTermination
+       pymoo/termination/robust.py              RobustTermination
+
+   FakeCTAEA runs a few "generations" with the setup/has_next/next loop of
+   pymoo/core/algorithm.py: each one draws synthetic designs between the
+   bounds (as FloatRandomSampling does), applies the repair and evaluates
+   the problem. It counts n_gen as pymoo 0.6 does: None before the first
+   generation, and the number of the NEXT generation after each one.
+
+3. FakeRun and FakeResult, small picklable stand-ins for a pymoo algorithm
+   object and the Result that its result() method returns. They are used to
+   write synthetic generation files for dataPrep.load_generations.
+
+All classes are at module level so the objects can be pickled. Use
+install(monkeypatch) or install_optimiser(monkeypatch) in a pytest test, or
+sys.modules.update(build_optimiser_modules()) in a subprocess.
 """
 import sys
 import types
@@ -24,17 +54,30 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # pymoo/util/misc.py
 # ---------------------------------------------------------------------------
-def at_least_2d_array(x, extend_as="row"):
-    if not isinstance(x, np.ndarray):
+def at_least_2d_array(x, extend_as="row", return_if_reshaped=False):
+    if x is None:
+        return x
+    elif not isinstance(x, np.ndarray):
         x = np.array([x])
 
-    if x.ndim == 1:
-        if extend_as == "row":
-            x = x[None, :]
-        elif extend_as == "column":
-            x = x[:, None]
+    has_been_reshaped = False
 
-    return x
+    if x.ndim == 1:
+        if extend_as.startswith("r"):
+            x = x[None, :]
+        elif extend_as.startswith("c"):
+            x = x[:, None]
+        else:
+            raise Exception(
+                "The option `extend_as` should be either `row` or `column`."
+            )
+
+        has_been_reshaped = True
+
+    if return_if_reshaped:
+        return x, has_been_reshaped
+    else:
+        return x
 
 
 def to_1d_array_if_possible(x):
@@ -49,12 +92,13 @@ def to_1d_array_if_possible(x):
 
 
 # ---------------------------------------------------------------------------
-# pymoo/decomposition/util.py (the pure Python version; the Cython version
-# in pymoo/cython/decomposition.pyx gives the same values)
+# pymoo/functions/standard/decomposition.py
 # ---------------------------------------------------------------------------
-def calc_distance_to_weights(F, weights, utopian_point):
+def calc_distance_to_weights(F, weights, utopian_point=None):
     norm = np.linalg.norm(weights, axis=1)
-    F = F - utopian_point
+
+    if utopian_point is not None:
+        F = F - utopian_point
 
     d1 = (F * weights).sum(axis=1) / norm
     d2 = np.linalg.norm(F - (d1[:, None] * weights / norm[:, None]), axis=1)
@@ -63,17 +107,28 @@ def calc_distance_to_weights(F, weights, utopian_point):
 
 
 # ---------------------------------------------------------------------------
-# pymoo/model/decomposition.py
+# pymoo/core/decomposition.py
 # ---------------------------------------------------------------------------
 class Decomposition:
-
-    def __init__(self, eps=0.0, _type="auto", **kwargs):
+    def __init__(self, eps=0.0, _type="auto", **kwargs) -> None:
+        super().__init__()
         self.eps = eps
         self._type = _type
         self.ideal_point, self.utopian_point, self.nadir_point = None, None, None
 
-    def do(self, F, weights, _type="auto", ideal_point=None,
-           utopian_point=None, nadir_point=None, **kwargs):
+    def __call__(self, *args, **kwargs):
+        return self.do(*args, **kwargs)
+
+    def do(
+        self,
+        F,
+        weights,
+        _type="auto",
+        ideal_point=None,
+        utopian_point=None,
+        nadir_point=None,
+        **kwargs,
+    ):
 
         _F, _weights = to_1d_array_if_possible(F), to_1d_array_if_possible(weights)
 
@@ -82,7 +137,9 @@ class Decomposition:
                 _type = "one_to_many"
             elif _F.ndim > 1 and _weights.ndim == 1:
                 _type = "many_to_one"
-            elif _F.ndim == 2 and _weights.ndim == 2 and _F.shape[0] == _weights.shape[0]:
+            elif (
+                _F.ndim == 2 and _weights.ndim == 2 and _F.shape[0] == _weights.shape[0]
+            ):
                 _type = "one_to_one"
             else:
                 _type = "many_to_many"
@@ -101,6 +158,7 @@ class Decomposition:
         if self.utopian_point is None:
             self.utopian_point = self.ideal_point - self.eps
 
+        # set the nadir point by default to value or default
         self.nadir_point = nadir_point
         if self.nadir_point is None:
             self.nadir_point = self.utopian_point + np.ones(F.shape[1])
@@ -131,8 +189,7 @@ class Decomposition:
 # pymoo/decomposition/pbi.py
 # ---------------------------------------------------------------------------
 class PBI(Decomposition):
-
-    def __init__(self, theta=5, **kwargs):
+    def __init__(self, theta=5, **kwargs) -> None:
         super().__init__(**kwargs)
         self.theta = theta
 
@@ -141,32 +198,20 @@ class PBI(Decomposition):
         return d1 + self.theta * d2
 
 
-# ---------------------------------------------------------------------------
-# pymoo/factory.py (only the "pbi" entry is needed)
-# ---------------------------------------------------------------------------
-def get_decomposition(name, *args, **kwargs):
-    if name != "pbi":
-        raise Exception("fake_pymoo only provides the 'pbi' decomposition")
-    return PBI(*args, **kwargs)
-
-
 def install(monkeypatch):
-    """Make "from pymoo.factory import get_decomposition" use this fake.
+    """Make "from pymoo.decomposition.pbi import PBI" use this fake.
 
     monkeypatch is the pytest fixture, so the real sys.modules entries come
     back after the test.
     """
-    package = types.ModuleType("pymoo")
-    factory = types.ModuleType("pymoo.factory")
-    factory.get_decomposition = get_decomposition
-    package.factory = factory
-    monkeypatch.setitem(sys.modules, "pymoo", package)
-    monkeypatch.setitem(sys.modules, "pymoo.factory", factory)
-    return factory
+    mods = build_optimiser_modules()
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    return mods["pymoo.decomposition.pbi"]
 
 
 # ---------------------------------------------------------------------------
-# stand-ins for a saved pymoo run (pymoo/model/algorithm.py, result())
+# stand-ins for a saved pymoo run (pymoo/core/algorithm.py, result())
 # ---------------------------------------------------------------------------
 class FakeResult:
     """Holds the optimum of one generation, as pymoo's Result does."""
@@ -188,147 +233,296 @@ class FakeRun:
 
 
 # ---------------------------------------------------------------------------
-# Fakes of the optimiser classes that main.py uses (pymoo 0.4.2.2 names):
-#
-#   pymoo/model/problem.py                     Problem
-#   pymoo/algorithms/ctaea.py                  CTAEA
-#   pymoo/factory.py                           get_reference_directions,
-#                                              get_sampling, get_crossover,
-#                                              get_mutation
-#   pymoo/operators/mixed_variable_operator.py MixedVariableCrossover,
-#                                              MixedVariableMutation,
-#                                              MixedVariableSampling
-#   pymoo/util/termination/f_tol.py            MultiObjectiveSpaceToleranceTermination
-#
-# They only record their arguments. FakeCTAEA runs a few "generations":
-# each one evaluates the problem on synthetic designs drawn between the
-# bounds. All classes are at module level so the objects can be pickled.
-# Use install_optimiser(monkeypatch) in a pytest test, or
-# sys.modules.update(build_optimiser_modules()) in a subprocess.
+# pymoo/core/problem.py
 # ---------------------------------------------------------------------------
 class Problem:
-    """pymoo.model.problem.Problem: stores the sizes and the bounds."""
+    """Stores the sizes and the bounds; evaluate() as in pymoo 0.6.2."""
 
-    def __init__(self, n_var=-1, n_obj=-1, n_constr=0, xl=None, xu=None,
-                 **kwargs):
+    def __init__(self, n_var=-1, n_obj=1, n_ieq_constr=0, n_eq_constr=0,
+                 xl=None, xu=None, vtype=None, **kwargs):
         self.n_var = n_var
         self.n_obj = n_obj
-        self.n_constr = n_constr
-        self.xl = None if xl is None else np.asarray(xl, dtype=float)
-        self.xu = None if xu is None else np.asarray(xu, dtype=float)
-        self.kwargs = kwargs
+        # pymoo 0.6 still accepts the old keyword n_constr (in kwargs)
+        self.n_ieq_constr = (n_ieq_constr if "n_constr" not in kwargs
+                             else max(n_ieq_constr, kwargs["n_constr"]))
+        self.n_eq_constr = n_eq_constr
+        self.data = dict(**kwargs)
+        self.vtype = vtype
+        self.xl = None if xl is None else np.asarray(xl).astype(float)
+        self.xu = None if xu is None else np.asarray(xu).astype(float)
 
-    def evaluate(self, X, *args, **kwargs):
-        out = {"F": None, "G": None}
+    @property
+    def n_constr(self):
+        return self.n_ieq_constr + self.n_eq_constr
+
+    def has_bounds(self):
+        return self.xl is not None and self.xu is not None
+
+    def bounds(self):
+        return self.xl, self.xu
+
+    def evaluate(self, X, *args, return_values_of=None,
+                 return_as_dictionary=False, **kwargs):
+        if return_values_of is None:
+            return_values_of = ["F"]
+            if self.n_ieq_constr > 0:
+                return_values_of.append("G")
+            if self.n_eq_constr > 0:
+                return_values_of.append("H")
+
+        X = at_least_2d_array(np.asarray(X), extend_as="row")
+        assert X.shape[1] == self.n_var, (
+            f"Input dimension {X.shape[1]} are not equal to n_var {self.n_var}!"
+        )
+
+        # the user function (vectorized evaluation)
+        out = {name: None for name in return_values_of}
         self._evaluate(X, out, *args, **kwargs)
-        return out
+
+        # the shapes of Problem._format_dict and default_shape
+        shape = {"F": (len(X), self.n_obj), "G": (len(X), self.n_ieq_constr),
+                 "H": (len(X), self.n_eq_constr)}
+        ret = {}
+        for name, v in out.items():
+            if v is not None:
+                if isinstance(v, list):
+                    v = np.column_stack(v)
+                ret[name] = np.array(v).reshape(shape[name]).astype(np.float64)
+        for name in return_values_of:
+            if name not in ret:
+                ret[name] = np.full(shape.get(name, len(X)), np.inf)
+
+        if return_as_dictionary:
+            return ret
+        if len(return_values_of) == 1:
+            return ret[return_values_of[0]]
+        return tuple(ret[e] for e in return_values_of)
+
+    def _evaluate(self, x, out, *args, **kwargs):
+        pass
 
 
-class FakeOperator:
-    """Returned by the get_* factory functions: records name and arguments."""
+# ---------------------------------------------------------------------------
+# pymoo/core/repair.py (with a minimal population of pymoo/core/population.py)
+# ---------------------------------------------------------------------------
+class FakeIndividual:
+    def __init__(self, X):
+        self.X = X
 
-    def __init__(self, factory, name, args, kwargs):
-        self.factory = factory
-        self.name = name
-        self.args = args
+
+class FakePopulation(list):
+    """A list of individuals with the get/set of pymoo's Population."""
+
+    @classmethod
+    def new(cls, X):
+        return cls(FakeIndividual(x) for x in np.asarray(X))
+
+    def get(self, name):
+        return np.array([getattr(ind, name) for ind in self])
+
+    def set(self, name, values):
+        for ind, value in zip(self, values):
+            setattr(ind, name, value)
+        return self
+
+
+class Repair:
+    def __init__(self, name=None, vtype=None, repair=None):
+        self.name = self.__class__.__name__ if name is None else name
+        self.vtype = vtype
+        self.repair = repair
+
+    def __call__(self, problem, pop, *args, **kwargs):
+        return self.do(problem, pop, *args, **kwargs)
+
+    def do(self, problem, pop, **kwargs):
+        X = np.array([ind.X for ind in pop])
+        if self.vtype is not None:
+            X = X.astype(self.vtype)
+
+        Xp = self._do(problem, X, **kwargs)
+
+        pop.set("X", Xp)
+        return pop
+
+    def _do(self, problem, X, **kwargs):
+        return X
+
+
+class NoRepair(Repair):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# operators: they only record their arguments (pymoo 0.6.2 defaults)
+# ---------------------------------------------------------------------------
+class FloatRandomSampling:
+    """pymoo/operators/sampling/rnd.py: uniform values between the bounds."""
+
+    def do(self, problem, n_samples, random_state):
+        X = random_state.random((n_samples, problem.n_var))
+        xl, xu = problem.bounds()
+        return xl + (xu - xl) * X
+
+
+class SBX:
+    """pymoo/operators/crossover/sbx.py (SimulatedBinaryCrossover)."""
+
+    def __init__(self, prob_var=0.5, eta=15, prob_exch=1.0, prob_bin=0.5,
+                 n_offsprings=2, prob=0.9, **kwargs):
+        self.n_parents = 2
+        self.prob_var = prob_var
+        self.eta = eta
+        self.prob_exch = prob_exch
+        self.prob_bin = prob_bin
+        self.n_offsprings = n_offsprings
+        self.prob = prob
         self.kwargs = kwargs
+
+
+class PM:
+    """pymoo/operators/mutation/pm.py (PolynomialMutation)."""
+
+    def __init__(self, prob=0.9, eta=20, at_least_once=False, prob_var=None,
+                 **kwargs):
+        self.prob = prob
+        self.eta = eta
+        self.at_least_once = at_least_once
+        self.prob_var = prob_var
+        self.kwargs = kwargs
+
+
+def comp_by_cv_dom_then_random(pop, P, random_state=None, **kwargs):
+    """pymoo/algorithms/moo/ctaea.py; the fake records its calls."""
+    comp_by_cv_dom_then_random.calls.append((pop, P, random_state, kwargs))
+    return P[:, :1].astype(int)
+
+
+comp_by_cv_dom_then_random.calls = []
+
+
+class RestrictedMating:
+    """pymoo/algorithms/moo/ctaea.py (a TournamentSelection)."""
+
+    def __init__(self, func_comp=None, pressure=2, **kwargs):
+        self.func_comp = func_comp
+        self.pressure = pressure
+        self.kwargs = kwargs
+
+
+class FakeRefDirs(np.ndarray):
+    """The array of reference directions, with the arguments of the call."""
+
+    def __array_finalize__(self, obj):
+        self.name = getattr(obj, "name", None)
+        self.args = getattr(obj, "args", ())
+        self.kwargs = getattr(obj, "kwargs", {})
 
 
 def get_reference_directions(name, *args, **kwargs):
-    return FakeOperator("get_reference_directions", name, args, kwargs)
+    """pymoo/util/ref_dirs/__init__.py: an array (n_points, n_dim).
+
+    The fake gives n_points copies of the centre direction, with the call
+    recorded. Only the "energy", "das-dennis" and "uniform" calls of the
+    form (name, n_dim, n_points or n_partitions) are needed.
+    """
+    n_dim, n_points = args[0], args[1]
+    ref_dirs = np.full((n_points, n_dim), 1.0 / n_dim).view(FakeRefDirs)
+    ref_dirs.name, ref_dirs.args, ref_dirs.kwargs = name, args, kwargs
+    return ref_dirs
 
 
-def get_sampling(name, *args, **kwargs):
-    return FakeOperator("get_sampling", name, args, kwargs)
+class MultiObjectiveSpaceTermination:
+    """pymoo/termination/ftol.py (a DeltaToleranceTermination)."""
 
-
-def get_crossover(name, *args, **kwargs):
-    return FakeOperator("get_crossover", name, args, kwargs)
-
-
-def get_mutation(name, *args, **kwargs):
-    return FakeOperator("get_mutation", name, args, kwargs)
-
-
-class _MixedVariableOperator:
-    def __init__(self, mask, operators):
-        self.mask = list(mask)
-        self.operators = dict(operators)
-
-
-class MixedVariableSampling(_MixedVariableOperator):
-    pass
-
-
-class MixedVariableCrossover(_MixedVariableOperator):
-    pass
-
-
-class MixedVariableMutation(_MixedVariableOperator):
-    pass
-
-
-class MultiObjectiveSpaceToleranceTermination:
-    def __init__(self, tol=0.0025, n_last=30, nth_gen=5, n_max_gen=None,
-                 n_max_evals=None, **kwargs):
+    def __init__(self, tol=0.0025, only_feas=True, n_skip=0, **kwargs):
+        assert tol >= 0
         self.tol = tol
-        self.n_last = n_last
-        self.nth_gen = nth_gen
-        self.n_max_gen = n_max_gen
-        self.n_max_evals = n_max_evals
+        self.only_feas = only_feas
+        self.n_skip = n_skip
+        self.kwargs = kwargs
+
+
+class RobustTermination:
+    """pymoo/termination/robust.py."""
+
+    def __init__(self, termination, period=30):
+        self.termination = termination
+        self.period = period
 
 
 class FakeCTAEA:
-    """pymoo.algorithms.ctaea.CTAEA with the setup/has_next/next loop.
+    """pymoo.algorithms.moo.ctaea.CTAEA with the setup/has_next/next loop.
 
-    It stops after max_gen generations (2 unless changed). Each generation
-    evaluates the problem on pop_size synthetic designs; the integer
-    variables (columns 4 and 5) are rounded, as pymoo's int operators do.
+    It stops after max_gen completed generations (2 unless changed). Each
+    generation evaluates the problem on pop_size = len(ref_dirs) synthetic
+    designs. The designs go through the repair given to CTAEA, as pymoo
+    0.6 applies it after the sampling and after each mating.
     """
 
     max_gen = 2
-    pop_size = 3
 
-    def __init__(self, ref_dirs=None, **kwargs):
+    def __init__(self, ref_dirs, sampling=None, selection=None, crossover=None,
+                 mutation=None, eliminate_duplicates=True, output=None,
+                 **kwargs):
         self.ref_dirs = ref_dirs
+        self.pop_size = len(ref_dirs)
+        self.sampling = sampling
+        self.selection = selection
+        self.crossover = crossover
+        self.mutation = mutation
+        self.eliminate_duplicates = eliminate_duplicates
+        self.repair = kwargs.pop("repair", None)
+        if self.repair is None:
+            self.repair = NoRepair()
         self.kwargs = kwargs
+        # pymoo/core/algorithm.py: Algorithm.__init__
         self.problem = None
         self.termination = None
         self.seed = None
-        self.n_gen = None
-        self.has_terminated = False
-        self.F = None
-        self.G = None
-        self.X = None
-
-    def setup(self, problem, termination=None, seed=None, **kwargs):
-        self.problem = problem
-        self.termination = termination
-        self.seed = seed
-        self.setup_kwargs = kwargs
-        self.n_gen = 1
+        self.random_state = None
+        self.n_iter = None
         self.is_initialized = False
+        self.pop = None
+        self.X = self.F = self.G = None
+
+    # pymoo/core/algorithm.py: n_gen is a property for n_iter
+    @property
+    def n_gen(self):
+        return self.n_iter
+
+    @n_gen.setter
+    def n_gen(self, value):
+        self.n_iter = value
+
+    def setup(self, problem, verbose=False, progress=False, **kwargs):
+        self.problem = problem
+        for key, value in kwargs.items():
+            self.__dict__[key] = value
+        self.random_state = np.random.default_rng(self.seed)
+        return self
 
     def has_next(self):
-        return not self.has_terminated
+        completed = 0 if self.n_iter is None else self.n_iter - 1
+        return completed < self.max_gen
 
     def next(self):
         if self.problem is None:
-            raise Exception("You have to call the `setup(problem)` method "
-                            "first before calling next().")
+            raise Exception("Please call `setup(problem)` before calling next().")
         if not self.is_initialized:
-            self.is_initialized = True
-        else:
-            self.n_gen += 1
-
-        rng = np.random.RandomState((self.seed or 0) + self.n_gen)
-        xl, xu = self.problem.xl, self.problem.xu
-        X = xl + rng.random_sample((self.pop_size, len(xl))) * (xu - xl)
-        X[:, 4:6] = np.round(X[:, 4:6])
-        out = self.problem.evaluate(X)
-        self.X, self.F, self.G = X, out["F"], out["G"]
-
-        self.has_terminated = self.n_gen >= self.max_gen
+            self.n_iter = 1
+        # stand-in for the sampling (first generation) or the mating (all
+        # other generations): uniform values between the bounds
+        X = FloatRandomSampling().do(self.problem, self.pop_size,
+                                     self.random_state)
+        pop = self.repair(self.problem, FakePopulation.new(X),
+                          random_state=self.random_state)
+        self.pop = pop
+        self.X = pop.get("X")
+        self.F, self.G = self.problem.evaluate(self.X)
+        self.is_initialized = True
+        # pymoo/core/algorithm.py: _post_advance increments n_iter last
+        self.n_iter += 1
 
     def result(self):
         return FakeResult(self.X, self.F)
@@ -338,11 +532,8 @@ CTAEA = FakeCTAEA
 
 
 def build_optimiser_modules():
-    """Returns {module name: module} for every pymoo module main.py imports.
-
-    pymoo.factory also keeps get_decomposition, so dataPrep.py works with
-    the same modules.
-    """
+    """Returns {module name: module} for every pymoo module that main.py and
+    dataPrep.py import, with the pymoo 0.6 layout."""
     def module(name, **attrs):
         mod = types.ModuleType(name)
         mod.__path__ = []
@@ -352,30 +543,42 @@ def build_optimiser_modules():
 
     mods = {
         "pymoo": module("pymoo"),
-        "pymoo.factory": module(
-            "pymoo.factory",
-            get_decomposition=get_decomposition,
-            get_reference_directions=get_reference_directions,
-            get_sampling=get_sampling,
-            get_crossover=get_crossover,
-            get_mutation=get_mutation),
-        "pymoo.model": module("pymoo.model"),
-        "pymoo.model.problem": module("pymoo.model.problem", Problem=Problem),
+        "pymoo.core": module("pymoo.core"),
+        "pymoo.core.problem": module("pymoo.core.problem", Problem=Problem),
+        "pymoo.core.repair": module("pymoo.core.repair", Repair=Repair,
+                                    NoRepair=NoRepair),
+        "pymoo.core.decomposition": module("pymoo.core.decomposition",
+                                           Decomposition=Decomposition),
+        "pymoo.decomposition": module("pymoo.decomposition"),
+        "pymoo.decomposition.pbi": module("pymoo.decomposition.pbi", PBI=PBI),
         "pymoo.algorithms": module("pymoo.algorithms"),
-        "pymoo.algorithms.ctaea": module("pymoo.algorithms.ctaea",
-                                         CTAEA=FakeCTAEA),
+        "pymoo.algorithms.moo": module("pymoo.algorithms.moo"),
+        "pymoo.algorithms.moo.ctaea": module(
+            "pymoo.algorithms.moo.ctaea",
+            CTAEA=FakeCTAEA,
+            RestrictedMating=RestrictedMating,
+            comp_by_cv_dom_then_random=comp_by_cv_dom_then_random),
         "pymoo.operators": module("pymoo.operators"),
-        "pymoo.operators.mixed_variable_operator": module(
-            "pymoo.operators.mixed_variable_operator",
-            MixedVariableCrossover=MixedVariableCrossover,
-            MixedVariableMutation=MixedVariableMutation,
-            MixedVariableSampling=MixedVariableSampling),
+        "pymoo.operators.sampling": module("pymoo.operators.sampling"),
+        "pymoo.operators.sampling.rnd": module(
+            "pymoo.operators.sampling.rnd",
+            FloatRandomSampling=FloatRandomSampling),
+        "pymoo.operators.crossover": module("pymoo.operators.crossover"),
+        "pymoo.operators.crossover.sbx": module(
+            "pymoo.operators.crossover.sbx", SBX=SBX),
+        "pymoo.operators.mutation": module("pymoo.operators.mutation"),
+        "pymoo.operators.mutation.pm": module(
+            "pymoo.operators.mutation.pm", PM=PM),
         "pymoo.util": module("pymoo.util"),
-        "pymoo.util.termination": module("pymoo.util.termination"),
-        "pymoo.util.termination.f_tol": module(
-            "pymoo.util.termination.f_tol",
-            MultiObjectiveSpaceToleranceTermination=(
-                MultiObjectiveSpaceToleranceTermination)),
+        "pymoo.util.ref_dirs": module(
+            "pymoo.util.ref_dirs",
+            get_reference_directions=get_reference_directions),
+        "pymoo.termination": module("pymoo.termination"),
+        "pymoo.termination.ftol": module(
+            "pymoo.termination.ftol",
+            MultiObjectiveSpaceTermination=MultiObjectiveSpaceTermination),
+        "pymoo.termination.robust": module(
+            "pymoo.termination.robust", RobustTermination=RobustTermination),
     }
     for name, mod in mods.items():
         if "." in name:

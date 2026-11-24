@@ -1,4 +1,4 @@
-"""Tests for moon.py with a fake Orekit (no JVM)."""
+"""Tests for moon.py with a fake Orekit 13 / orekit-jpype (no JVM)."""
 import sys
 
 import numpy as np
@@ -31,7 +31,8 @@ def test_moon_attributes(world, monkeypatch):
     assert world.instances("OneAxisEllipsoid") == [ellipsoid]
     assert ellipsoid.args == (Moon.eqRadius, 0.002, Moon.bodyFrame)
     # creating the moon does not start a JVM by itself
-    assert world.calls_to("orekit.initVM") == []
+    assert world.calls_to("orekit_jpype.initVM") == []
+    assert world.jvm_started is False
 
 
 def test_moon_does_not_use_dop_computer(world):

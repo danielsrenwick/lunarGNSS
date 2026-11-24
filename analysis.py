@@ -75,7 +75,7 @@ def propagateConstellation(satellites, dates, bodyFrame, minRadius):
                 # Moon, as the surface points do
                 bodyPosition = _xyz(
                     state.getPVCoordinates(bodyFrame).getPosition())
-            except Exception as error:  # Orekit errors arrive as JavaError
+            except Exception as error:  # Java exceptions (JPype JException)
                 return PropagationResult(
                     True, "propagation failed: %s" % (error, ), inertialPos,
                     inertialVel, bodyPos)
@@ -211,9 +211,8 @@ def constellationAnalysis(config, stepSize, points):
 
     # station-keeping delta v of each satellite. The averaging period is
     # the Keplerian period of the initial orbit of each satellite
-    # The semi-major axis is read from the orbit of the state:
-    # SpacecraftState.getA() was removed in Orekit 13, but
-    # SpacecraftState.getOrbit().getA() works in Orekit 10 to 13
+    # The semi-major axis is read from the orbit of the state, because
+    # Orekit 13 has no SpacecraftState.getA()
     initialA = np.array(
         [sat.initialState.getOrbit().getA() for sat in satellites],
         dtype=float)

@@ -2,7 +2,8 @@
 
 main.py is imported again for each test, after the fake pymoo modules are
 in sys.modules, because iterationProblem is a subclass of pymoo's Problem.
-All designs and results are synthetic.
+The tests at the end use the real pymoo 0.6 (they are skipped when it is not
+installed), with a fake simulation. All designs and results are synthetic.
 """
 import os
 import pickle
@@ -74,12 +75,18 @@ def main(monkeypatch):
                         types.SimpleNamespace(register=registered.append))
     monkeypatch.setattr(module.orekit_setup, "check_data_files",
                         lambda: checks.append(True))
+    # a test that runs designs without its own fake simulation must not
+    # run the real simulation (analyses() would hide its errors)
+    real_simulations = []
+    monkeypatch.setattr(module.analysis, "constellationAnalysis",
+                        lambda *args: real_simulations.append(args))
     module._test_contexts = contexts
     module._test_registered = registered
     module._test_checks = checks
     yield module
     module._pool = None
     sys.modules.pop("main", None)
+    assert real_simulations == [], "the real simulation was called"
 
 
 def fake_results(value=1.0):
@@ -133,11 +140,16 @@ def test_no_unused_imports_or_module_level_jvm():
 # ---------------------------------------------------------------------------
 def test_problem_bounds_unchanged(main):
     problem = main.iterationProblem()
-    assert (problem.n_var, problem.n_obj, problem.n_constr) == (7, 4, 4)
+    assert (problem.n_var, problem.n_obj, problem.n_ieq_constr) == (7, 4, 4)
+    assert (problem.n_eq_constr, problem.n_constr) == (0, 4)
+    # the pymoo 0.4 keyword n_constr is not used any more
+    assert "n_constr" not in problem.data
+    # s and p (columns 4 and 5) have bounds 0.5 wider than [3, 10], as the
+    # integer operators of pymoo 0.4 used; IntegerRepair limits them again
     np.testing.assert_array_equal(problem.xl,
-                                  [5000.0, 0.0, 0.0, 0.0, 3, 3, 0])
+                                  [5000.0, 0.0, 0.0, 0.0, 2.5, 2.5, 0])
     np.testing.assert_array_equal(problem.xu,
-                                  [50000.0, 0.5, 90.0, 360.0, 10, 10, 1])
+                                  [50000.0, 0.5, 90.0, 360.0, 10.5, 10.5, 1])
 
 
 def test_constraints_use_config(main, monkeypatch):
@@ -148,7 +160,7 @@ def test_constraints_use_config(main, monkeypatch):
                   [8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
                   [8000.0, 0.1, 50.0, 0.0, 3.0000001, 2.9999999, 0.5]])
 
-    out = main.iterationProblem().evaluate(x)
+    out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
     np.testing.assert_array_equal(out["F"], np.array(results, dtype=float))
     G = out["G"]
     assert G.shape == (3, 4)
@@ -178,7 +190,7 @@ def test_constraints_follow_changed_settings(main, monkeypatch):
     monkeypatch.setattr(config, "MAX_DV_OPTIMISER", 0.1)
     monkeypatch.setattr(config, "MAX_SATELLITES", 10)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]])
-    G = main.iterationProblem().evaluate(x)["G"]
+    F, G = main.iterationProblem().evaluate(x)
     np.testing.assert_allclose(G[0], [10.0, 0.5, 1.0, 0.4])
 
 
@@ -285,34 +297,98 @@ def test_parse_args_rejects_bad_cpus(main, value, capsys):
 def test_algorithm_settings_unchanged(main):
     algorithm = main.build_algorithm()
     assert isinstance(algorithm, fake_pymoo.FakeCTAEA)
-    assert algorithm.ref_dirs.args == (4, 200)
     assert algorithm.ref_dirs.name == "energy"
-    assert algorithm.kwargs["eliminate_duplicates"] is True
+    assert algorithm.ref_dirs.args == (4, 200)
+    assert algorithm.ref_dirs.kwargs == {"seed": 1}
+    assert algorithm.ref_dirs.shape == (200, 4)
+    assert algorithm.pop_size == 200
+    assert algorithm.eliminate_duplicates is True
 
-    mask = ["real", "real", "real", "real", "int", "int", "real"]
-    sampling = algorithm.kwargs["sampling"]
-    crossover = algorithm.kwargs["crossover"]
-    mutation = algorithm.kwargs["mutation"]
-    for operator in (sampling, crossover, mutation):
-        assert operator.mask == mask
-    assert sampling.operators["real"].name == "real_random"
-    assert sampling.operators["int"].name == "int_random"
-    assert crossover.operators["real"].name == "real_sbx"
-    assert crossover.operators["int"].name == "int_sbx"
-    for op in crossover.operators.values():
-        assert op.kwargs == {"prob": 0.75, "eta": 5.0}
-    assert mutation.operators["real"].name == "real_pm"
-    assert mutation.operators["int"].name == "int_pm"
-    for op in mutation.operators.values():
-        assert op.kwargs == {"eta": 10.0}
+    assert isinstance(algorithm.sampling, fake_pymoo.FloatRandomSampling)
 
+    crossover = algorithm.crossover
+    assert isinstance(crossover, fake_pymoo.SBX)
+    assert (crossover.prob, crossover.eta, crossover.n_offsprings) == (
+        0.9, 5.0, 2)
+    # the other SBX values keep the pymoo defaults (the same as pymoo 0.4)
+    assert (crossover.prob_var, crossover.prob_exch, crossover.prob_bin) == (
+        0.5, 1.0, 0.5)
+
+    mutation = algorithm.mutation
+    assert isinstance(mutation, fake_pymoo.PM)
+    assert (mutation.prob, mutation.eta) == (1.0, 10.0)
+    # per-variable probability: the pymoo default 1 / n_var
+    assert mutation.prob_var is None
+
+    assert isinstance(algorithm.repair, main.IntegerRepair)
+    assert isinstance(algorithm.selection, fake_pymoo.RestrictedMating)
+    assert algorithm.selection.func_comp is main.compare_parents
+    assert algorithm.selection.pressure == 2
+
+
+def test_termination_settings(main):
     termination = main.build_termination()
-    assert (termination.tol, termination.n_last,
-            termination.nth_gen) == (1e-3, 30, 5)
+    assert isinstance(termination, fake_pymoo.RobustTermination)
+    assert termination.period == 30
+    inner = termination.termination
+    assert isinstance(inner, fake_pymoo.MultiObjectiveSpaceTermination)
+    assert (inner.tol, inner.n_skip, inner.only_feas) == (1e-3, 4, True)
 
+
+def test_new_run_setup(main):
     run = main.new_run()
     assert run.seed == 1
     assert isinstance(run.problem, main.iterationProblem)
+    assert isinstance(run.termination, fake_pymoo.RobustTermination)
+    assert run.n_gen is None
+    assert main.completed_generations(run) == 0
+
+
+def test_integer_repair_rounds_only_s_and_p(main):
+    X = np.array([[5000.4, 0.26, 10.5, 359.6, 3.4, 9.6, 0.5],
+                  [49999.9, 0.01, 0.4, 0.5, 4.5, 5.5, 0.49]])
+    original = X.copy()
+    problem = main.iterationProblem()
+    pop = fake_pymoo.FakePopulation.new(X)
+
+    repaired = main.IntegerRepair()(problem, pop).get("X")
+
+    assert repaired.dtype == np.float64
+    # rounded half up (4.5 -> 5, where np.round gives 4)
+    np.testing.assert_array_equal(repaired[:, [4, 5]],
+                                  [[3.0, 10.0], [5.0, 6.0]])
+    # the other variables are not changed
+    np.testing.assert_array_equal(repaired[:, [0, 1, 2, 3, 6]],
+                                  original[:, [0, 1, 2, 3, 6]])
+    # the array given to the repair is not changed
+    np.testing.assert_array_equal(X, original)
+    assert main.INTEGER_VARIABLES == [4, 5]
+
+
+def test_compare_parents_calls_the_ctaea_tournament(main):
+    calls = fake_pymoo.comp_by_cv_dom_then_random.calls
+    del calls[:]
+    pop, P, rng = object(), np.array([[3, 1], [0, 2]]), object()
+    S = main.compare_parents(pop, P, random_state=rng, algorithm="a")
+    np.testing.assert_array_equal(S, [[3], [0]])
+    assert calls == [(pop, P, rng, {"algorithm": "a"})]
+
+
+def test_compare_parents_and_repair_can_be_pickled(main):
+    assert pickle.loads(pickle.dumps(main.compare_parents)) is (
+        main.compare_parents)
+    assert type(pickle.loads(pickle.dumps(main.IntegerRepair()))) is (
+        main.IntegerRepair)
+
+
+def test_completed_generations_follows_pymoo_06_n_gen(main):
+    run = types.SimpleNamespace(n_gen=None)
+    assert main.completed_generations(run) == 0
+    # pymoo 0.6: after the first generation n_gen is 2
+    run.n_gen = 2
+    assert main.completed_generations(run) == 1
+    run.n_gen = 121
+    assert main.completed_generations(run) == 120
 
 
 def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
@@ -326,9 +402,13 @@ def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
     assert sorted(os.listdir(str(target))) == [
         "evolution_1.npy", "evolution_2.npy"
     ]
-    assert run.n_gen == 2
+    assert main.completed_generations(run) == 2
+    assert run.n_gen == 3
     # every design of both generations was simulated through the pool
-    assert len(calls) == 2 * fake_pymoo.FakeCTAEA.pop_size
+    assert len(calls) == 2 * run.pop_size
+    # the repair rounded s and p before the simulation
+    for design, _, _ in calls:
+        assert design[4] == round(design[4]) and design[5] == round(design[5])
     pools = [pool for c in main._test_contexts for pool in c.pools]
     assert len(pools) == 1 and pools[0].processes == 2
     # the pool is stopped at the end of the run
@@ -336,9 +416,19 @@ def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
 
     saved, = np.load(str(target / "evolution_2.npy"),
                      allow_pickle=True).flatten()
-    assert saved.n_gen == 2
+    assert saved.n_gen == 3
     assert isinstance(saved.problem, main.iterationProblem)
     np.testing.assert_array_equal(saved.F, run.F)
+
+
+def test_main_prints_completed_generations(main, monkeypatch, tmp_path,
+                                           capsys):
+    fn, _ = fake_results()
+    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    main.main(["--generations-dir", str(tmp_path)])
+    numbers = [line.strip() for line in capsys.readouterr().out.splitlines()
+               if line.strip()]
+    assert numbers == ["1", "2"]
 
 
 def test_main_existing_dir_is_kept(main, monkeypatch, tmp_path):
@@ -364,47 +454,90 @@ def test_main_resume(main, monkeypatch, tmp_path):
 
     out = tmp_path / "resumed"
     resumed = main.main(["--resume", path, "--generations-dir", str(out)])
-    assert resumed.n_gen == 4
+    assert main.completed_generations(resumed) == 4
     assert sorted(os.listdir(str(out))) == [
         "evolution_3.npy", "evolution_4.npy"
     ]
-    assert len(calls) == 2 * fake_pymoo.FakeCTAEA.pop_size
+    assert len(calls) == 2 * run.pop_size
 
 
-def test_load_run_adopts_problem_saved_from_script(main, tmp_path,
-                                                   monkeypatch):
-    """Old files refer to __main__.iterationProblem; after loading, the
-    problem must use the pool of the module main."""
-    script = types.ModuleType("fake_script_main")
+def write_pymoo04_file(path, monkeypatch):
+    """Writes a synthetic generation file that refers to a pymoo 0.4 class
+    (pymoo.algorithms.ctaea.CTAEA), as the files in generationsOld/ do.
 
-    class iterationProblem(fake_pymoo.Problem):
+    The module exists only while the file is written; pymoo 0.6 does not
+    have it.
+    """
+    old = types.ModuleType("pymoo.algorithms.ctaea")
+
+    class CTAEA(object):
         pass
 
-    iterationProblem.__module__ = "fake_script_main"
-    iterationProblem.__qualname__ = "iterationProblem"
-    script.iterationProblem = iterationProblem
-    monkeypatch.setitem(sys.modules, "fake_script_main", script)
+    CTAEA.__module__ = "pymoo.algorithms.ctaea"
+    CTAEA.__qualname__ = "CTAEA"
+    old.CTAEA = CTAEA
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "pymoo.algorithms.ctaea", old)
+        run = CTAEA()
+        run.n_gen = 5
+        np.save(path, run)
+    with open(path, "rb") as handle:
+        assert b"pymoo.algorithms.ctaea" in handle.read()
 
-    run = fake_pymoo.FakeCTAEA()
-    run.setup(iterationProblem(n_var=7, n_obj=4, n_constr=4,
-                               xl=np.zeros(7), xu=np.ones(7)))
-    run.n_gen = 5
+
+def test_load_run_rejects_pymoo04_file(main, tmp_path, monkeypatch):
+    import dataPrep
     path = str(tmp_path / "evolution_5.npy")
-    np.save(path, run)
+    write_pymoo04_file(path, monkeypatch)
+    with pytest.raises(dataPrep.Pymoo04FileError,
+                       match="written by pymoo 0.4.*again") as info:
+        main.load_run(path)
+    assert path in str(info.value)
+    assert isinstance(info.value.__cause__, ModuleNotFoundError)
 
+
+def test_resume_from_pymoo04_file_fails_before_the_pool(main, tmp_path,
+                                                        monkeypatch):
+    import dataPrep
+    path = str(tmp_path / "evolution_5.npy")
+    write_pymoo04_file(path, monkeypatch)
+    with pytest.raises(dataPrep.Pymoo04FileError):
+        main.main(["--resume", path, "--generations-dir", str(tmp_path)])
+    assert main._test_contexts == []
+
+
+def test_load_run_reads_new_file(main, tmp_path, monkeypatch):
+    fn, _ = fake_results()
+    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    run = main.new_run()
+    run.next()
+    path = main.save_generation(run, str(tmp_path))
     loaded = main.load_run(path)
     assert type(loaded.problem) is main.iterationProblem
-    assert loaded.n_gen == 5
+    assert loaded.n_gen == run.n_gen == 2
+    np.testing.assert_array_equal(loaded.X, run.X)
+
+
+def test_load_run_has_no_class_switch(main):
+    """The pymoo 0.4 compatibility code (__class__ switch) is removed."""
+    with open(os.path.join(REPO, "main.py")) as handle:
+        source = handle.read()
+    assert "__class__" not in source
+    assert "pymoo.model" not in source
+    assert "pymoo.factory" not in source
 
 
 def test_saved_generation_refers_to_module_main(main, tmp_path):
     """New files must name main.iterationProblem, not __main__."""
     run = main.new_run()
     path = main.save_generation(run, str(tmp_path))
+    assert os.path.basename(path) == "evolution_0.npy"
     with open(path, "rb") as handle:
         data = handle.read()
     assert b"__main__" not in data
     assert b"iterationProblem" in data
+    assert b"IntegerRepair" in data
+    assert b"compare_parents" in data
     # pickle protocol 2+ stores module and name as separate strings
     assert pickle.loads(pickle.dumps(run)).problem.__class__ is (
         main.iterationProblem)
@@ -452,3 +585,250 @@ def test_script_run_saves_files_that_name_module_main(tmp_path):
         data = handle.read()
     assert b"__main__" not in data
     assert b"iterationProblem" in data
+
+
+# ---------------------------------------------------------------------------
+# the real pymoo 0.6 (skipped when it is not installed)
+# ---------------------------------------------------------------------------
+def _real_pymoo_or_skip():
+    pytest.importorskip("pymoo")
+    from pymoo.version import __version__
+    if tuple(int(n) for n in __version__.split(".")[:2]) < (0, 6):
+        pytest.skip("needs pymoo 0.6, found %s" % __version__)
+
+
+@pytest.fixture
+def real_main(monkeypatch):
+    """main.py imported with the real pymoo 0.6 and a synthetic poolHandler.
+
+    poolHandler returns cheap analytic objectives instead of running the
+    pool and the simulation. Each population that pymoo evaluates is
+    recorded in module._test_evaluated.
+    """
+    _real_pymoo_or_skip()
+    sys.modules.pop("main", None)
+    import main as module
+
+    evaluated = []
+
+    def synthetic_pool_handler(configs):
+        X = np.array(configs, dtype=float, copy=True)
+        evaluated.append(X)
+        a, e, i, aop, s, p, f = X.T
+        gdop = 1.0 + a / 10000.0 + 4.0 * e + 0.01 * np.abs(i - 45.0)
+        hdop = 0.5 + 0.5 * gdop - 0.002 * aop / 3.6 + 0.1 * f
+        deltav = 0.2 * e + 0.00001 * a
+        return np.column_stack([gdop, hdop, deltav, s * p]).tolist()
+
+    def no_pool(*args, **kwargs):
+        raise AssertionError("the real pool must not be used")
+
+    monkeypatch.setattr(module, "poolHandler", synthetic_pool_handler)
+    monkeypatch.setattr(module, "get_pool", no_pool)
+    module._test_evaluated = evaluated
+    yield module
+    sys.modules.pop("main", None)
+
+
+def _check_population(problem, X):
+    assert X.dtype == np.float64
+    # s and p are whole numbers in every evaluated population
+    np.testing.assert_array_equal(X[:, 4:6], np.round(X[:, 4:6]))
+    # the bounds hold
+    assert np.all(X >= problem.xl) and np.all(X <= problem.xu)
+
+
+def test_real_pymoo_algorithm_settings(real_main):
+    from pymoo.algorithms.moo.ctaea import CTAEA
+    from pymoo.operators.crossover.sbx import SBX
+    from pymoo.operators.mutation.pm import PM
+    from pymoo.operators.sampling.rnd import FloatRandomSampling
+    from pymoo.termination.ftol import MultiObjectiveSpaceTermination
+    from pymoo.termination.robust import RobustTermination
+
+    algorithm = real_main.build_algorithm()
+    assert isinstance(algorithm, CTAEA)
+    assert algorithm.ref_dirs.shape == (200, 4)
+    assert algorithm.pop_size == algorithm.n_offsprings == 200
+    assert isinstance(algorithm.initialization.sampling, FloatRandomSampling)
+    # the repair is used after the sampling and after the mating
+    assert isinstance(algorithm.repair, real_main.IntegerRepair)
+    assert algorithm.initialization.repair is algorithm.repair
+    assert algorithm.mating.repair is algorithm.repair
+    crossover, mutation = algorithm.mating.crossover, algorithm.mating.mutation
+    assert isinstance(crossover, SBX) and isinstance(mutation, PM)
+    assert crossover.n_offsprings == 2
+    assert (crossover.prob.value, crossover.eta.value,
+            crossover.prob_var.value) == (0.9, 5.0, 0.5)
+    assert (mutation.prob.value, mutation.eta.value) == (1.0, 10.0)
+    assert mutation.get_prob_var(real_main.iterationProblem()) == (
+        pytest.approx(1 / 7))
+    assert algorithm.mating.selection.func_comp is real_main.compare_parents
+
+    termination = real_main.build_termination()
+    assert isinstance(termination, RobustTermination)
+    assert termination.history.size == 30
+    assert isinstance(termination.termination, MultiObjectiveSpaceTermination)
+    assert (termination.termination.tol,
+            termination.termination.n_skip) == (1e-3, 4)
+
+    problem = real_main.iterationProblem()
+    assert (problem.n_ieq_constr, problem.n_constr) == (4, 4)
+
+
+def test_real_pymoo_integer_repair(real_main):
+    from pymoo.core.population import Population
+
+    problem = real_main.iterationProblem()
+    X = np.array([[5000.4, 0.26, 10.5, 359.6, 3.4, 9.6, 0.5],
+                  [49999.9, 0.01, 0.4, 0.5, 4.5, 5.5, 0.49]])
+    pop = real_main.IntegerRepair()(problem, Population.new(X=X))
+    repaired = pop.get("X")
+    assert repaired.dtype == np.float64
+    np.testing.assert_array_equal(repaired[:, 4:6], [[3.0, 10.0], [5.0, 6.0]])
+    np.testing.assert_array_equal(repaired[:, [0, 1, 2, 3, 6]],
+                                  X[:, [0, 1, 2, 3, 6]])
+
+
+def test_integer_repair_keeps_the_widened_ends_inside_3_to_10(main):
+    problem = main.iterationProblem()
+    X = np.tile([20000.0, 0.1, 45.0, 90.0, 0.0, 0.0, 0.5], (6, 1))
+    X[:, 4] = [2.5, 2.9999, 3.4999, 9.5, 10.4999, 10.5]
+    X[:, 5] = X[::-1, 4]
+    pop = fake_pymoo.FakePopulation.new(X)
+
+    repaired = main.IntegerRepair()(problem, pop).get("X")
+
+    # 2.5 is the lower end of the wider bounds: it must give 3, not 2
+    np.testing.assert_array_equal(repaired[:, 4],
+                                  [3.0, 3.0, 3.0, 10.0, 10.0, 10.0])
+    np.testing.assert_array_equal(repaired[:, 5],
+                                  [10.0, 10.0, 10.0, 3.0, 3.0, 3.0])
+
+
+def test_real_pymoo_sampling_gives_every_s_and_p_the_same_chance(real_main):
+    # the initial population of a real run: sampling, then IntegerRepair.
+    # With the exact bounds [3, 10], 3 and 10 would get about half the
+    # share of the other values
+    from pymoo.core.initialization import Initialization
+    from pymoo.operators.sampling.rnd import FloatRandomSampling
+
+    problem = real_main.iterationProblem()
+    init = Initialization(FloatRandomSampling(),
+                          repair=real_main.IntegerRepair())
+    X = init.do(problem, 80000, random_state=np.random.default_rng(3)).get("X")
+
+    for column in (4, 5):
+        values, counts = np.unique(X[:, column], return_counts=True)
+        np.testing.assert_array_equal(values, np.arange(3.0, 11.0))
+        share = counts / counts.sum()
+        # 1/8 each, within 5 standard deviations of the sampling noise
+        assert np.all(np.abs(share - 1.0 / 8.0) < 5 * np.sqrt(
+            (1 / 8) * (7 / 8) / counts.sum())), share
+
+
+def test_real_pymoo_run_save_load_and_resume(real_main, tmp_path):
+    import dataPrep
+    from pymoo.algorithms.moo.ctaea import CTAEA
+
+    run = real_main.new_run()
+    problem = run.problem
+    paths = []
+    for generation in (1, 2, 3):
+        run.next()
+        assert real_main.completed_generations(run) == generation
+        paths.append(real_main.save_generation(run, str(tmp_path)))
+    assert [os.path.basename(p) for p in paths] == [
+        "evolution_1.npy", "evolution_2.npy", "evolution_3.npy"]
+
+    evaluated = real_main._test_evaluated
+    # the first population has 200 designs; each later one has the 200
+    # offspring of the generation
+    assert len(evaluated) == 3
+    assert all(len(X) == 200 for X in evaluated)
+    for X in evaluated:
+        _check_population(problem, X)
+    for X in (run.pop.get("X"), run.da.get("X")):
+        _check_population(problem, X)
+    # the integer variables take more than one value
+    assert len(np.unique(np.concatenate(evaluated)[:, 4])) > 1
+    assert run.has_next()
+
+    # the saved generation loads, refers to the module main, and continues
+    # exactly as the run that was not stopped (the random state is saved)
+    with open(paths[1], "rb") as handle:
+        data = handle.read()
+    assert b"__main__" not in data
+    resumed = real_main.load_run(paths[1])
+    assert isinstance(resumed, CTAEA)
+    assert type(resumed.problem) is real_main.iterationProblem
+    assert real_main.completed_generations(resumed) == 2
+    resumed.next()
+    assert real_main.completed_generations(resumed) == 3
+    _check_population(problem, evaluated[-1])
+    np.testing.assert_array_equal(evaluated[-1], evaluated[2])
+    np.testing.assert_array_equal(resumed.pop.get("X"), run.pop.get("X"))
+    np.testing.assert_array_equal(resumed.result().F, run.result().F)
+
+    # dataPrep reads the files of the real pymoo
+    designs = dataPrep.load_generations(str(tmp_path), first=1, last=3)
+    assert len(designs) > 0
+    np.testing.assert_array_equal(designs[["s", "p"]],
+                                  np.round(designs[["s", "p"]]))
+    assert (designs["T"] == designs["s"] * designs["p"]).all()
+
+
+def test_real_pymoo_run_optimisation_names_files(real_main, tmp_path):
+    from pymoo.termination.max_gen import MaximumGenerationTermination
+
+    run = real_main.new_run()
+    # pymoo 0.6 updates the termination before it increments n_gen, so
+    # this stops after 4 completed generations
+    run.termination = MaximumGenerationTermination(4)
+    real_main.run_optimisation(run, str(tmp_path))
+    assert sorted(os.listdir(str(tmp_path))) == [
+        "evolution_1.npy", "evolution_2.npy", "evolution_3.npy",
+        "evolution_4.npy"]
+    assert not run.has_next()
+    assert real_main.completed_generations(run) == 4
+
+
+class _StubOptimum(object):
+    """Stands in for algorithm.opt: get("feas", "F") as a Population."""
+
+    def __init__(self, F):
+        self.F = np.asarray(F, dtype=float)
+
+    def get(self, *names):
+        values = {"feas": np.ones(len(self.F), dtype=bool), "F": self.F}
+        return tuple(values[name] for name in names)
+
+
+def _updates_until_stop(termination, fronts):
+    for n, F in enumerate(fronts, start=1):
+        termination.update(types.SimpleNamespace(opt=_StubOptimum(F)))
+        if termination.has_terminated():
+            return n
+    return None
+
+
+def test_real_pymoo_termination_semantics(real_main):
+    """Checks the description of build_termination() in main.py."""
+    front = np.array([[0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 1.0, 0.0]])
+
+    # an optimum that does not change: the first change is calculated in
+    # the 6th generation (n_skip=4), and then 30 results of 1.0 are needed
+    assert _updates_until_stop(real_main.build_termination(),
+                               [front] * 100) == 35
+
+    # a large change in every generation: no stop
+    moving = [front * (1.0 + 0.1 * k) for k in range(100)]
+    assert _updates_until_stop(real_main.build_termination(), moving) is None
+
+    # a small drift (0.0004 of the range in each generation, less than
+    # tol): after the first result of 1.0 the optimum is compared with the
+    # same earlier optimum, so the change grows until it is more than tol,
+    # and the run does not stop (pymoo 0.4 compared each generation with
+    # the one before it and stopped)
+    drift = [front + 0.0004 * k for k in range(200)]
+    assert _updates_until_stop(real_main.build_termination(), drift) is None

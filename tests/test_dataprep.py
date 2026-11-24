@@ -1,7 +1,9 @@
 """Tests for dataPrep.py (fixes F8, F11, M2, M3 and M7).
 
 All the data is synthetic. pymoo is replaced by tests/fakes/fake_pymoo.py,
-which copies the PBI decomposition of pymoo 0.4.2.2.
+which copies the PBI decomposition of pymoo 0.6.2. The tests that use the
+fixture real_pymoo use the real pymoo 0.6 instead (they are skipped when it
+is not installed).
 """
 import os
 import re
@@ -22,8 +24,19 @@ COLUMNS = dataPrep.X_COLUMNS + dataPrep.F_COLUMNS
 
 
 @pytest.fixture(autouse=True)
-def fake_pymoo_installed(monkeypatch):
+def fake_pymoo_installed(request, monkeypatch):
+    if "real_pymoo" in request.fixturenames:
+        return None
     return fake_pymoo.install(monkeypatch)
+
+
+@pytest.fixture
+def real_pymoo():
+    pymoo = pytest.importorskip("pymoo")
+    from pymoo.version import __version__
+    if tuple(int(n) for n in __version__.split(".")[:2]) < (0, 6):
+        pytest.skip("needs pymoo 0.6, found %s" % __version__)
+    return pymoo
 
 
 def design(f, x=None):
@@ -39,7 +52,7 @@ def frame(rows):
 
 def pbi(F_norm):
     """PBI value with the weights and theta of dataPrep.py."""
-    decomp = fake_pymoo.get_decomposition("pbi", theta=dataPrep.THETA, eps=0)
+    decomp = fake_pymoo.PBI(theta=dataPrep.THETA, eps=0.0)
     return np.ravel(decomp.do(np.asarray(F_norm, dtype=float), dataPrep.WEIGHTS))
 
 
@@ -71,7 +84,7 @@ def decomp_of(results, a):
 # the fake PBI (sanity checks against values calculated by hand)
 # ---------------------------------------------------------------------------
 def test_fake_pbi_matches_hand_calculation():
-    decomp = fake_pymoo.get_decomposition("pbi", theta=0.5, eps=0)
+    decomp = fake_pymoo.PBI(theta=0.5, eps=0.0)
     # on the weight vector: d1 = |F|, d2 = 0
     assert decomp.do(np.array([[3.0, 4.0]]), np.array([3.0, 4.0]))[0] == pytest.approx(5.0)
     # perpendicular to the weight vector: d1 = 0, d2 = |F|
@@ -308,65 +321,117 @@ def test_source_has_no_dataframe_append():
     with open(os.path.join(REPO_DIR, "dataPrep.py")) as handle:
         source = handle.read()
     assert "results.append(" not in source
-    # M7: no import of main.py at module level (it would load pymoo and
-    # the Orekit modules). The only import of main is the lazy one inside
-    # _alias_old_problem_class(), for old generation files
-    assert not re.search(r"^(import main\b|from main import)", source, re.M)
-    lazy = re.findall(r"^\s+(?:import main\b|from main import).*$", source, re.M)
-    assert len(lazy) == 1
+    # M7: no import of main.py (it would load pymoo and the Orekit
+    # modules). The old lazy import for the pymoo 0.4 files is removed too
+    assert not re.search(r"^\s*(import main\b|from main import)", source, re.M)
+    assert "_alias_old_problem_class" not in source
+    assert "pymoo.factory" not in source
 
 
 # ---------------------------------------------------------------------------
-# old generation files (R-pipe-1 / R-tests-4)
+# the PBI decomposition of pymoo 0.6
 # ---------------------------------------------------------------------------
-@pytest.fixture
-def old_generation_file(tmp_path, monkeypatch):
-    """A synthetic generation file whose problem object is pickled as
-    __main__.iterationProblem, as the old main.py wrote it.
+def test_pbi_decomposition_uses_pymoo_06_pbi(fake_pymoo_installed):
+    decomp = dataPrep.pbi_decomposition(0.5)
+    assert isinstance(decomp, fake_pymoo_installed.PBI)
+    assert (decomp.theta, decomp.eps) == (0.5, 0.0)
+    # do() puts the ideal point, and so the utopian point, at the origin
+    decomp.do(np.array([[1.0, 2.0, 3.0, 4.0]]), dataPrep.WEIGHTS)
+    np.testing.assert_array_equal(decomp.utopian_point, np.zeros(4))
 
-    Returns (folder, fake main module). The fake main module stands in for
-    main.py, so that the test needs neither pymoo nor main's imports.
-    """
-    import __main__
+
+def test_real_pbi_matches_fake_pbi(real_pymoo):
+    from pymoo.decomposition.pbi import PBI
+    decomp = dataPrep.pbi_decomposition(dataPrep.THETA)
+    assert isinstance(decomp, PBI)
+    rng = np.random.default_rng(7)
+    F = rng.uniform(0.0, 1.0, size=(50, 4))
+    real = np.ravel(decomp.do(F, dataPrep.WEIGHTS))
+    np.testing.assert_allclose(real, pbi(F), rtol=1e-12, atol=1e-12)
+    # the ideal point defaults to zeros, as in pymoo 0.4
+    np.testing.assert_array_equal(decomp.ideal_point, np.zeros(4))
+    np.testing.assert_array_equal(decomp.utopian_point, np.zeros(4))
+    # the hand calculation of test_fake_pbi_matches_hand_calculation
+    assert decomp.do(np.array([[1.0, 1.0]]), np.array([1.0, 0.0]))[0] == (
+        pytest.approx(1.5))
+
+
+def test_real_build_results_matches_fake(real_pymoo, monkeypatch):
+    rows = [design([2.0, 1.0, 0.02, 12.0], x=[1.0, 0, 0, 0, 3, 4, 0]),
+            design([4.0, 2.0, 0.05, 24.0], x=[2.0, 0, 0, 0, 4, 6, 0]),
+            design([3.0, 6.0, 0.01, 30.0], x=[3.0, 0, 0, 0, 5, 6, 0])]
+    real = dataPrep.build_results(frame(rows))
+    with monkeypatch.context() as patch:
+        fake_pymoo.install(patch)
+        fake = dataPrep.build_results(frame(rows))
+    pd.testing.assert_frame_equal(real, fake)
+
+
+# ---------------------------------------------------------------------------
+# generation files written by pymoo 0.4 (for example generationsOld/)
+# ---------------------------------------------------------------------------
+def write_pickle_with_class(path, module_name, class_name, monkeypatch):
+    """Writes a synthetic generation file whose run object is an instance
+    of module_name.class_name. The module exists only while the file is
+    written, as a pymoo 0.4 module does not exist with pymoo 0.6."""
     import types
-
-    # the class as the old script defined it, in the __main__ namespace
-    old_class = type("iterationProblem", (), {"__module__": "__main__"})
-    monkeypatch.setattr(__main__, "iterationProblem", old_class, raising=False)
-    run = FakeRun(np.array([[7000.0, 0.0, 10.0, 20.0, 3, 4, 0.5]]),
+    module = types.ModuleType(module_name)
+    cls = type(class_name, (FakeRun,), {"__module__": module_name})
+    setattr(module, class_name, cls)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, module_name, module)
+        run = cls(np.array([[7000.0, 0.0, 10.0, 20.0, 3, 4, 0.5]]),
                   np.array([[2.0, 1.0, 0.01, 12.0]]))
-    run.problem = old_class()
-    np.save(os.path.join(str(tmp_path), "evolution_6"), run)
-    with open(os.path.join(str(tmp_path), "evolution_6.npy"), "rb") as handle:
-        assert b"__main__" in handle.read()
-
-    # dataPrep runs as a script with no iterationProblem in __main__.
-    # monkeypatch puts back the state from before the test afterwards
-    monkeypatch.delattr(__main__, "iterationProblem")
-
-    new_class = type("iterationProblem", (), {"__module__": "main"})
-    fake_main = types.ModuleType("main")
-    fake_main.iterationProblem = new_class
-    monkeypatch.setitem(sys.modules, "main", fake_main)
-    return tmp_path, fake_main
+        np.save(path, run)
+    with open(path, "rb") as handle:
+        assert module_name.encode() in handle.read()
 
 
-def test_old_generation_files_still_load(old_generation_file):
-    folder, fake_main = old_generation_file
-    df = dataPrep.load_generations(str(folder), first=6, last=6)
-    assert len(df) == 1
-    assert df['a'].iloc[0] == 7000.0
-    run = dataPrep.load_run(os.path.join(str(folder), "evolution_6.npy"))
-    assert isinstance(run.problem, fake_main.iterationProblem)
+def test_pymoo04_file_gives_clear_error(tmp_path, monkeypatch):
+    # the first class in a pymoo 0.4 file is pymoo.algorithms.ctaea.CTAEA
+    path = os.path.join(str(tmp_path), "evolution_6.npy")
+    write_pickle_with_class(path, "pymoo.algorithms.ctaea", "CTAEA",
+                            monkeypatch)
+    with pytest.raises(dataPrep.Pymoo04FileError,
+                       match=r"written by pymoo 0\.4.*again with main\.py"):
+        dataPrep.load_generations(str(tmp_path), first=6, last=6)
+    with pytest.raises(dataPrep.Pymoo04FileError) as info:
+        dataPrep.load_run(path)
+    assert path in str(info.value)
+    assert isinstance(info.value.__cause__, ModuleNotFoundError)
+    assert issubclass(dataPrep.Pymoo04FileError, RuntimeError)
 
 
-def test_old_generation_file_without_main_gives_clear_error(
-        old_generation_file, monkeypatch):
-    folder, _ = old_generation_file
-    # main cannot be imported: None in sys.modules makes import fail
-    monkeypatch.setitem(sys.modules, "main", None)
-    with pytest.raises(RuntimeError, match="older main.py"):
-        dataPrep.load_generations(str(folder), first=6, last=6)
+def test_pymoo04_class_in_existing_module_gives_clear_error(tmp_path,
+                                                            monkeypatch):
+    # a pymoo 0.4 class whose module still exists in pymoo 0.6
+    import types
+    path = os.path.join(str(tmp_path), "evolution_6.npy")
+    write_pickle_with_class(path, "pymoo.util.misc", "OldClass", monkeypatch)
+    misc = types.ModuleType("pymoo.util.misc")
+    monkeypatch.setitem(sys.modules, "pymoo.util.misc", misc)
+    with pytest.raises(dataPrep.Pymoo04FileError) as info:
+        dataPrep.load_run(path)
+    assert isinstance(info.value.__cause__, AttributeError)
+
+
+def test_missing_pymoo_is_not_reported_as_pymoo04(tmp_path, monkeypatch):
+    path = os.path.join(str(tmp_path), "evolution_6.npy")
+    write_pickle_with_class(path, "pymoo.algorithms.moo.ctaea", "CTAEA",
+                            monkeypatch)
+    # pymoo itself cannot be imported: None in sys.modules makes import fail
+    monkeypatch.setitem(sys.modules, "pymoo", None)
+    with pytest.raises(ModuleNotFoundError) as info:
+        dataPrep.load_run(path)
+    assert not isinstance(info.value, dataPrep.Pymoo04FileError)
+
+
+def test_other_missing_modules_are_not_hidden(tmp_path, monkeypatch):
+    path = os.path.join(str(tmp_path), "evolution_6.npy")
+    write_pickle_with_class(path, "synthetic_missing_module", "Run",
+                            monkeypatch)
+    with pytest.raises(ModuleNotFoundError, match="synthetic_missing_module"):
+        dataPrep.load_run(path)
 
 
 def test_new_generation_files_do_not_import_main(tmp_path, monkeypatch):
@@ -384,3 +449,23 @@ def test_other_attribute_errors_are_not_hidden(tmp_path, monkeypatch):
     monkeypatch.setattr(dataPrep.np, "load", broken)
     with pytest.raises(AttributeError, match="something else"):
         dataPrep.load_generations(str(tmp_path), first=6, last=6)
+
+
+def test_is_pymoo04_error_cases():
+    import types
+    assert dataPrep._is_pymoo04_error(
+        ModuleNotFoundError("x", name="pymoo.model"))
+    assert not dataPrep._is_pymoo04_error(ModuleNotFoundError("x", name="pymoo"))
+    assert not dataPrep._is_pymoo04_error(ModuleNotFoundError("x", name=None))
+    assert not dataPrep._is_pymoo04_error(
+        ModuleNotFoundError("x", name="pymoo_other.model"))
+    # Python 3.14: the module is in error.obj
+    assert dataPrep._is_pymoo04_error(AttributeError(
+        "no attribute", name="X", obj=types.ModuleType("pymoo.util.misc")))
+    assert not dataPrep._is_pymoo04_error(AttributeError(
+        "no attribute", name="X", obj=types.ModuleType("main")))
+    # an AttributeError without obj: only the message is used
+    assert dataPrep._is_pymoo04_error(AttributeError(
+        "Can't get attribute 'X' on <module 'pymoo.util.misc' from 'f.py'>"))
+    assert not dataPrep._is_pymoo04_error(AttributeError("something else"))
+    assert not dataPrep._is_pymoo04_error(ValueError("pymoo.model"))

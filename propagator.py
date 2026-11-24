@@ -32,16 +32,14 @@ class satellite:
         # instead chooses its own step size to keep the position error near
         # config.POSITION_TOLERANCE (metres). The DOP sampling interval
         # (config.STEP_SIZE) is now independent of the integrator steps
-        # integrator_tolerances() calls NumericalPropagator.tolerances() in
-        # Orekit 10 to 12 and ToleranceProvider in Orekit 13, where the old
-        # method is deprecated (see orekit_setup.py)
+        # integrator_tolerances() uses the ToleranceProvider of Orekit 13
+        # (see orekit_setup.py). Its two rows are Java double[] arrays
         tolerances = orekit_setup.integrator_tolerances(
             float(config.POSITION_TOLERANCE), initialOrbit,
             OrbitType.CARTESIAN)
         self.integrator = DormandPrince853Integrator(
-            float(config.MIN_STEP), float(config.MAX_STEP),
-            orekit_setup.double_array(tolerances[0]),
-            orekit_setup.double_array(tolerances[1]))
+            float(config.MIN_STEP), float(config.MAX_STEP), tolerances[0],
+            tolerances[1])
 
         self.propagator = NumericalPropagator(self.integrator)
         # the tolerances above are for Cartesian coordinates, so the

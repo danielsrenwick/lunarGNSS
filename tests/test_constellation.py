@@ -105,7 +105,7 @@ def test_walker_elements_accepts_float_integers():
 # ---------------------------------------------------------------------------
 # class constellation, with fake Orekit modules
 # ---------------------------------------------------------------------------
-class FakePositionAngle:
+class FakePositionAngleType:
     MEAN = "MEAN"
     TRUE = "TRUE"
     ECCENTRIC = "ECCENTRIC"
@@ -119,16 +119,14 @@ class FakeKeplerianOrbit:
 
 @pytest.fixture
 def fake_orekit(monkeypatch):
-    setupModule = types.ModuleType("orekit_setup")
-    setupModule.PositionAngle = FakePositionAngle
     orbitsModule = types.ModuleType("org.orekit.orbits")
     orbitsModule.KeplerianOrbit = FakeKeplerianOrbit
+    orbitsModule.PositionAngleType = FakePositionAngleType
     orgModule = types.ModuleType("org")
     orekitModule = types.ModuleType("org.orekit")
     orgModule.orekit = orekitModule
     orekitModule.orbits = orbitsModule
 
-    monkeypatch.setitem(sys.modules, "orekit_setup", setupModule)
     monkeypatch.setitem(sys.modules, "org", orgModule)
     monkeypatch.setitem(sys.modules, "org.orekit", orekitModule)
     monkeypatch.setitem(sys.modules, "org.orekit.orbits", orbitsModule)
@@ -156,6 +154,6 @@ def test_constellation_builds_orbits_with_mean_anomaly(fake_orekit):
     for orbit, expected in zip(c.initialOrbit, elements):
         assert isinstance(orbit, FakeKeplerianOrbit)
         assert orbit.args[:6] == pytest.approx(expected)
-        assert orbit.args[6] == FakePositionAngle.MEAN
+        assert orbit.args[6] == FakePositionAngleType.MEAN
         assert orbit.args[7:] == ("moonFrame", "initialDate", 4.9e12)
         assert all(isinstance(x, float) for x in orbit.args[:6])

@@ -14,86 +14,44 @@ had no 10 deg elevation mask, and had other errors (DOP of 0 on failure,
 fixed-step integrator, plane change from inclination only, true instead of
 mean anomaly phasing, per-generation normalisation in dataPrep.py).
 Do not use those numbers. Run the optimisation again to regenerate them.
-dataPrep.py can still read the old generation files (they refer to the
-class __main__.iterationProblem of the old main.py), for example to compare
-old and new runs.
+The old generation files were written by pymoo 0.4, which this version no
+longer uses; pymoo 0.6 cannot load them, and main.py --resume and
+dataPrep.py stop with a clear error if you give them one.
 
 Install
 -------
-There are two ways to install the software: with uv (the primary way) or
-with conda (the alternative). Use only one of them.
-
-A. With uv (pyproject.toml and uv.lock)
 1. Install uv (https://docs.astral.sh/uv/).
 2. From the repository folder, make the environment:
 	$ uv sync
-   This makes the folder .venv/ with Python 3.9 (.python-version) and the
-   exact versions in uv.lock. If Python 3.9 is not installed, uv downloads
+   This makes the folder .venv/ with Python 3.14 (.python-version) and the
+   exact versions in uv.lock. If Python 3.14 is not installed, uv downloads
    it. "uv sync" also installs pytest (dependency group "dev").
 3. Put "uv run" before each command (see below), or activate .venv/.
 
-This route uses orekit-jpype (Orekit 13, through JPype) from PyPI, because
-the JCC "orekit" package (Orekit 10.3) is only on conda-forge. With
-Python 3.9 on x86_64 (Linux, macOS, Windows) or on macOS arm64, uv also
+Orekit comes from orekit-jpype (Orekit 13, through JPype), and uv also
 installs jdk4py, a Java runtime, so you do not have to install Java.
-pyproject.toml allows only Python 3.8 and 3.9, because pymoo 0.4.2.2 and
-scipy 1.6.3 have no builds for Python 3.10+.
-On Python 3.8 (for example "uv sync --python 3.8") and on Linux aarch64,
-uv does not install jdk4py: set JAVA_HOME to a Java 11+ runtime that has
-the module jdk.zipfs (each full JDK has it). The last jdk4py for Python 3.8
-(17.0.3) has no jdk.zipfs, which JPype needs, so orekit_setup.py does not
-use that runtime even if it is installed.
-After a change to the dependencies in pyproject.toml, run "uv lock" and
-"uv sync" again and commit uv.lock.
+orekit_setup.py points JAVA_HOME at that runtime when Orekit starts.
+jdk4py and all the other packages have ready-made builds (wheels) for
+Linux (x86_64, aarch64), macOS (Apple Silicon, Intel) and Windows (x86_64),
+so no compiler is needed.
+
+Versions (see uv.lock for the exact ones): Python 3.14, orekit-jpype 13.1,
+jdk4py 25, pymoo 0.6, numpy 2.5, scipy 1.18, pandas 3.1, tqdm, pytest 9.
+To move to newer releases within the bounds in pyproject.toml:
+	$ uv lock --upgrade
+	$ uv sync
+	$ uv run pytest
+and commit uv.lock. After a change to the dependencies in pyproject.toml,
+run "uv lock" and "uv sync" again and commit uv.lock.
 
 For the notebook results/resultsPlotting.ipynb (optional):
 	$ uv sync --group notebook
 	$ uv run --group notebook jupyter notebook results/resultsPlotting.ipynb
 
-B. With conda (environment.yml)
-This route uses the JCC orekit package (Orekit 10.3) from conda-forge.
-1. Install conda (Miniforge or Anaconda).
-2. Create and activate the environment from environment.yml:
-	$ conda env create -f environment.yml
-	$ conda activate lunarGNSS
-3. Use the commands below without "uv run".
-
-Versions
-The versions are pinned, because the code uses the pymoo 0.4 API:
-	conda: python=3.8, orekit=10.3 (conda-forge), numpy=1.21, scipy=1.6.3,
-	       pandas=1.3, tqdm, pytest, and pymoo==0.4.2.2 (pip)
-	uv:    the same numpy, scipy, pandas and pymoo versions, with
-	       orekit-jpype 13 instead of orekit 10.3 (see uv.lock)
-Do NOT run "pip install -U pymoo" (pymoo 0.5+ has a different API).
-The code works with the JCC Orekit 10.3 package and with orekit-jpype
-(Orekit 13). orekit_setup.py hides the API differences between them (for
-example PositionAngle, which Orekit 12 renamed to PositionAngleType). Do
-not update the JCC orekit package of the conda route to a different
-version; that version was not tested.
-
-Notes:
-- On Linux, PyPI has only the source package of pymoo 0.4.2.2 (wheels exist
-  for macOS x86_64 and Windows). uv and pip build it, which needs a C++
-  compiler. pyproject.toml gives numpy to this build
-  ([tool.uv.extra-build-dependencies]). If its compiled modules cannot be
-  built, pymoo prints "Compilation Failed" and installs its pure Python
-  code, which gives the same results more slowly. To check:
-	$ uv run python -c "from pymoo.util.function_loader import is_compiled; print(is_compiled())"
-- The uv route has wheels for all its packages except pymoo (see above) on
-  Linux x86_64, macOS x86_64 and Windows x86_64. On Apple Silicon, scipy
-  1.6.3 and pandas 1.3 have no arm64 wheels, so use an x86_64 Python under
-  Rosetta. On Linux aarch64, jdk4py and jpype1 have no wheels: uv does not
-  install jdk4py there (set JAVA_HOME, see above) and builds jpype1 from its
-  source package, which needs a C++ compiler. This platform was not tested.
-- conda-forge has no orekit 10.3 build for Apple Silicon (osx-arm64). Use the
-  Intel build under Rosetta:
-	$ CONDA_SUBDIR=osx-64 conda env create -f environment.yml
-
 Run the optimisation
 --------------------
 From the repository folder:
 	$ uv run python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
-(conda route: python main.py ...)
 
 	--resume FILE          continue from a saved generation file
 	                       (for example generations/evolution_120.npy)
@@ -108,7 +66,6 @@ the run with Ctrl+C at any time and continue later with --resume.
 Prepare the results
 -------------------
 	$ uv run python dataPrep.py [--generations-dir DIR] [--first N] [--last N] [--output FILE]
-(conda route: python dataPrep.py ...)
 
 This loads generations N = 6 (default) up to the last saved one, keeps the
 designs within the limits in config.py (MAX_GDOP, MAX_HDOP, MAX_DV_REPORT,
@@ -140,14 +97,13 @@ data/grgm1200a_deg10.gfc
 	converted to the ICGEM format with tools/sha_to_icgem.py. The header of
 	the file gives the source URL and the details of the conversion.
 	To make it again:
-	$ python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg10.gfc \
+	$ uv run python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg10.gfc \
 		--max-degree 10 --model-name GRGM1200A
 
 Tests
 -----
 From the repository folder:
 	$ uv run pytest
-(conda route: pytest)
 The tests use fakes for Orekit and pymoo (tests/fakes/) and synthetic data,
 so they do not need a JVM. The tests that check the real data files of the
 repository (for example data/grgm1200a_deg10.gfc) are not part of the

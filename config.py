@@ -57,14 +57,6 @@ GRAVITY_FILE_PATTERN = r"^grgm1200a_deg10\.gfc$"
 # Orekit data archive (Earth orientation, ephemerides, time scales)
 OREKIT_DATA = os.path.join(REPO_DIR, "orekit-data.zip")
 
-# Python wrapper of Orekit (see orekit_setup.py):
-#   "auto"   uses the JCC conda package "orekit" (Orekit 10.3, see
-#            environment.yml) if it can be imported, else orekit-jpype
-#            (Orekit 13 from PyPI, installed by "uv sync")
-#   "jcc"    always uses the JCC conda package "orekit"
-#   "jpype"  always uses orekit-jpype
-OREKIT_BACKEND = "auto"
-
 # ---------------------------------------------------------------------------
 # Penalties and constraints
 # ---------------------------------------------------------------------------

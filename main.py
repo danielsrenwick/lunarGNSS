@@ -1,4 +1,4 @@
-# Runs the CTAEA optimisation of the lunar GNSS constellation with pymoo.
+# Runs the CTAEA optimisation of the lunar GNSS constellation with pymoo 0.6.
 #
 # Usage (from the repository folder):
 #   python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
@@ -11,8 +11,13 @@
 # Importing this module does NOT start the JVM, so other scripts (and
 # pickle, when it loads a saved generation) can import it safely.
 #
-# The saved generation files refer to the class iterationProblem and pymoo
-# calls poolHandler, so neither name may change.
+# The saved generation files refer to the classes iterationProblem and
+# IntegerRepair and to the function compare_parents, and pymoo calls
+# poolHandler, so none of these names may change.
+#
+# Generation files written by the old pymoo 0.4 version (for example the
+# files in generationsOld/) cannot be loaded with pymoo 0.6: load_run()
+# raises dataPrep.Pymoo04FileError for them.
 import argparse
 import atexit
 import copy
@@ -28,7 +33,8 @@ import config as settings
 import analysis
 import orekit_setup
 
-from pymoo.model.problem import Problem
+from pymoo.core.problem import Problem
+from pymoo.core.repair import Repair
 
 # tqdm only displays the progress through each generation; the
 # optimisation runs without it
@@ -47,6 +53,18 @@ _pool = None
 _closeRegistered = False
 
 
+# indices of the integer design variables s and p, and their allowed values
+INTEGER_VARIABLES = [4, 5]
+INTEGER_LOWER = np.array([3.0, 3.0])
+INTEGER_UPPER = np.array([10.0, 10.0])
+# the float operators see the integer variables in bounds that are 0.5
+# wider at each end, as pymoo 0.4 did, so that after rounding (see
+# IntegerRepair) every whole number from 3 to 10 is equally likely. With the
+# exact bounds [3, 10], the end values 3 and 10 would only get half the
+# chance of the other values
+INTEGER_MARGIN = 0.5
+
+
 # define a class to handle the optimisation within Pymoo
 class iterationProblem(Problem):
     def __init__(self):
@@ -54,11 +72,15 @@ class iterationProblem(Problem):
         # a (km), e, i (deg), aop (deg), s, p, f_fraction
         lowerBounds = np.array([5000.0, 0.0, 0.0, 0.0, 3, 3, 0])
         upperBounds = np.array([50000.0, 0.5, 90.0, 360.0, 10, 10, 1])
+        # the integer variables get the wider bounds (see INTEGER_MARGIN);
+        # IntegerRepair brings each value back to a whole number in [3, 10]
+        lowerBounds[INTEGER_VARIABLES] = INTEGER_LOWER - INTEGER_MARGIN
+        upperBounds[INTEGER_VARIABLES] = INTEGER_UPPER + INTEGER_MARGIN
 
         super().__init__(
             n_var=7,  # a, e, i, aop, s, p, f
             n_obj=4,  # gdop, hdop, deltav, t
-            n_constr=4,
+            n_ieq_constr=4,  # g1 to g4
             xl=lowerBounds,
             xu=upperBounds)
 
@@ -157,62 +179,119 @@ def poolHandler(configs):
     return results
 
 
+# rounds the integer variables s and p of each design to whole numbers
+# pymoo 0.6 has no mixed-variable operators for an array problem, so the
+# float operators are applied to all seven variables and this repair rounds
+# s and p after the sampling and after each mating (CTAEA gives it to the
+# Initialization and to the Mating, see pymoo/algorithms/base/genetic.py).
+# This is what the IntegerFromFloat operators of pymoo 0.4 did (float
+# operator on bounds 0.5 wider, then rounding). Each value is rounded half
+# up and then limited to [3, 10], so 2.5 gives 3 and 10.5 gives 10 (np.round
+# would give 2 for 2.5). The array stays float: pymoo's RoundingRepair is
+# not used, because it changes the whole array to int
+class IntegerRepair(Repair):
+    def _do(self, problem, X, **kwargs):
+        X = np.array(X, dtype=float)
+        rounded = np.floor(X[:, INTEGER_VARIABLES] + 0.5)
+        X[:, INTEGER_VARIABLES] = np.clip(rounded, INTEGER_LOWER,
+                                          INTEGER_UPPER)
+        return X
+
+
+# the binary tournament of CTAEA (pymoo.algorithms.moo.ctaea
+# comp_by_cv_dom_then_random), unchanged. In pymoo 0.6.2 that function is
+# wrapped by pymoo.util.default_random_state, which gives a local function
+# that pickle cannot save. The default selection of CTAEA keeps it, so a
+# saved generation file could not be written. This module-level function
+# can be pickled and only calls the pymoo function
+def compare_parents(pop, P, **kwargs):
+    from pymoo.algorithms.moo.ctaea import comp_by_cv_dom_then_random
+    return comp_by_cv_dom_then_random(pop, P, **kwargs)
+
+
 # creates the CTAEA algorithm with the same settings as the original runs
+# (pymoo 0.4.2.2 with mixed-variable operators). The differences from
+# pymoo 0.4 are:
+#   - the integer variables s and p use the float operators followed by
+#     IntegerRepair. As in pymoo 0.4, the float operators see their bounds
+#     0.5 wider at each end (INTEGER_MARGIN), so every value from 3 to 10 is
+#     equally likely
+#   - the mutation probability of each variable is now 1/7 for all seven
+#     variables. pymoo 0.4 applied PM to each type of variable separately:
+#     1/5 for each of the five reals and 1/2 for each of the two integers
+#   - none for the crossover probability: it is 0.9, the value that the
+#     original runs used. The old main.py asked for prob=0.75, but pymoo 0.4
+#     ignored it: MixedVariableCrossover made one decision for each mating
+#     with the default probability 0.9 of its base class Crossover, and used
+#     only the _do of its sub-operators, so their prob=0.75 had no effect
 def build_algorithm():
-    from pymoo.algorithms.ctaea import CTAEA
-    from pymoo.factory import (
-        get_reference_directions,
-        get_sampling,
-        get_mutation,
-        get_crossover, )
-    from pymoo.operators.mixed_variable_operator import (
-        MixedVariableCrossover,
-        MixedVariableMutation,
-        MixedVariableSampling, )
+    from pymoo.algorithms.moo.ctaea import CTAEA, RestrictedMating
+    from pymoo.operators.crossover.sbx import SBX
+    from pymoo.operators.mutation.pm import PM
+    from pymoo.operators.sampling.rnd import FloatRandomSampling
+    from pymoo.util.ref_dirs import get_reference_directions
 
     # defines the number of constellations to be generated for each
     # iteration
     iterationSize = 200
     # defines the directions within the objective space through which
-    # the CTAEA algorithm will search
-    ref_dirs = get_reference_directions("energy", 4, iterationSize)
-    # defines the type used for each of the seven input variables
-    mask = ["real", "real", "real", "real", "int", "int", "real"]
+    # the CTAEA algorithm will search. pymoo 0.6 always calculates the
+    # energy directions with the random seed 1 (ReferenceDirectionFactory.do
+    # in pymoo/util/reference_direction.py), and the seed given here is
+    # ignored, so the directions are the same in each run
+    ref_dirs = get_reference_directions("energy", 4, iterationSize, seed=1)
     # defines the random sampling used for the selection of configurations
-    sampling = MixedVariableSampling(mask, {
-        "real": get_sampling("real_random"),
-        "int": get_sampling("int_random")
-    })
-    # defines the crossover model used
-    crossover = MixedVariableCrossover(
-        mask, {
-            "real": get_crossover("real_sbx", prob=0.75, eta=5.0),
-            "int": get_crossover("int_sbx", prob=0.75, eta=5.0)
-        })
-    # defines the mutation model used
-    mutation = MixedVariableMutation(
-        mask, {
-            "real": get_mutation("real_pm", eta=10.0),
-            "int": get_mutation("int_pm", eta=10.0)
-        })
+    sampling = FloatRandomSampling()
+    # defines the crossover model used. n_offsprings=2 is the SBX default
+    # that the original runs used (the default crossover of CTAEA has 1)
+    crossover = SBX(prob=0.9, eta=5.0, n_offsprings=2)
+    # defines the mutation model used. prob=1.0 mutates every offspring, as
+    # pymoo 0.4 did (the pymoo 0.6 default is 0.9)
+    mutation = PM(prob=1.0, eta=10.0)
     # creates a object containing the CTAEA algorithm with the
     # given directions, sampling, crossover, and mutation defined
     # above
     return CTAEA(
         ref_dirs=ref_dirs,
         sampling=sampling,
+        selection=RestrictedMating(func_comp=compare_parents),
         crossover=crossover,
         mutation=mutation,
+        repair=IntegerRepair(),
         eliminate_duplicates=True)
 
 
 # sets the tolerance at which the algorithm will terminate
 # the current value of 1e-3 makes it continue more or less indefinitely
+#
+# pymoo 0.4 used MultiObjectiveSpaceToleranceTermination(tol=1e-3,
+# n_last=30, nth_gen=5): in each generation it calculated the change of the
+# optimum from the previous generation (ideal point, nadir point and IGD,
+# normalised), and in each 5th generation it stopped if the last 30 changes
+# were all 1e-3 or less.
+#
+# pymoo 0.6 (pymoo/termination/ftol.py, delta.py and robust.py):
+#   - MultiObjectiveSpaceTermination(tol=1e-3) calculates the same change
+#     from the previous generation. n_skip=4 calculates it only in each 5th
+#     generation and repeats the last result in the generations between.
+#     When the change is 1e-3 or less, the result is 1.0 and the check is
+#     then done in each generation, against the same earlier optimum, until
+#     a change is more than 1e-3
+#   - RobustTermination(period=30) stops when the last 30 results are all
+#     1.0
+# So, as before, the run cannot stop before about 30 generations and it
+# stops after 30 generations in sequence with a change of 1e-3 or less. The
+# differences are: each generation of the sequence is compared with the
+# optimum from before the sequence (not with the previous generation), so
+# a slow drift of less than 1e-3 in each generation does not stop the run;
+# the stop can occur in any generation (not only in each 5th); and only
+# the feasible designs of the optimum are used (with no feasible design the
+# change is infinite). tests/test_main.py checks this with the real pymoo
 def build_termination():
-    from pymoo.util.termination.f_tol import (
-        MultiObjectiveSpaceToleranceTermination, )
-    return MultiObjectiveSpaceToleranceTermination(
-        tol=1e-3, n_last=30, nth_gen=5)
+    from pymoo.termination.ftol import MultiObjectiveSpaceTermination
+    from pymoo.termination.robust import RobustTermination
+    return RobustTermination(
+        MultiObjectiveSpaceTermination(tol=1e-3, n_skip=4), period=30)
 
 
 # creates a fresh optimisation with the given variables, objectives, and
@@ -225,25 +304,34 @@ def new_run():
 
 
 # loads a saved generation to continue from it
-# Generation files written before this version was run as a script refer
-# to "__main__.iterationProblem". Their problem is switched to the class of
-# this module, so that it uses the pool of this module
+# A file written by pymoo 0.4 (for example in generationsOld/) cannot be
+# loaded: dataPrep.Pymoo04FileError tells the user to make it again
 def load_run(path):
-    run, = np.load(path, allow_pickle=True).flatten()
-    problem = getattr(run, "problem", None)
-    if (problem is not None
-            and type(problem).__name__ == "iterationProblem"
-            and not isinstance(problem, iterationProblem)):
-        problem.__class__ = iterationProblem
-    return run
+    # imported here, so that the worker processes do not load pandas
+    import dataPrep
+    return dataPrep.load_run(path)
+
+
+# returns the number of generations that the run has completed
+# pymoo 0.6 increments n_gen at the END of each generation (after the
+# termination check, see Algorithm._post_advance in pymoo/core/algorithm.py),
+# so between generations n_gen is the number of the NEXT generation (it is
+# None before the first generation). pymoo 0.4 gave the number of the last
+# completed generation
+def completed_generations(run):
+    if run.n_gen is None:
+        return 0
+    return run.n_gen - 1
 
 
 # saves the state of the optimiser after a generation, as
-# <generationsDir>/evolution_<n>.npy
+# <generationsDir>/evolution_<n>.npy, where n is the number of completed
+# generations (the same numbers as the files of pymoo 0.4)
 # this allows one to restart from any generation, or load each generation
 # for analysis at the end (see dataPrep.py)
 def save_generation(run, generationsDir):
-    path = os.path.join(generationsDir, "evolution_%d.npy" % run.n_gen)
+    path = os.path.join(generationsDir,
+                        "evolution_%d.npy" % completed_generations(run))
     np.save(path, run)
     return path
 
@@ -255,7 +343,7 @@ def run_optimisation(run, generationsDir):
     while run.has_next():
         run.next()
         save_generation(run, generationsDir)
-        print("\n\n", run.n_gen)
+        print("\n\n", completed_generations(run))
     return run
 
 

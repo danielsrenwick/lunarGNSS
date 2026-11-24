@@ -1,7 +1,7 @@
 """The constellation class with the shared fake Orekit (F6, M4).
 
 The Walker phasing must be in MEAN anomaly, so every KeplerianOrbit must be
-built with PositionAngle.MEAN, the Moon inertial frame, the Moon mu, the
+built with PositionAngleType.MEAN, the Moon inertial frame, the Moon mu, the
 initial date and the mean anomaly from walker_elements(). All designs are
 synthetic.
 """
@@ -28,9 +28,9 @@ DESIGNS = [
 ]
 
 
-@pytest.fixture(params=[10, 11, 12])
-def world(request, monkeypatch):
-    return install_fake_orekit(monkeypatch, version=request.param)
+@pytest.fixture
+def world(monkeypatch):
+    return install_fake_orekit(monkeypatch)
 
 
 def build(world, design):
@@ -44,8 +44,8 @@ def build(world, design):
 @pytest.mark.parametrize("design", DESIGNS)
 def test_orbits_use_mean_anomaly_frame_mu_and_date(world, design):
     const, moon, date = build(world, design)
-    import orekit_setup
-    mean = orekit_setup.PositionAngle.MEAN
+    from org.orekit.orbits import PositionAngleType
+    mean = PositionAngleType.MEAN
 
     expected = walker_elements(design)
     orbits = world.instances("KeplerianOrbit")
@@ -53,8 +53,7 @@ def test_orbits_use_mean_anomaly_frame_mu_and_date(world, design):
     assert const.initialOrbit == orbits
 
     for orbit, (a, e, i, aop, raan, M) in zip(orbits, expected):
-        # the anomaly type passed is the MEAN member of the right enum
-        # (PositionAngle on Orekit 10/11, PositionAngleType on 12+)
+        # the anomaly type passed is PositionAngleType.MEAN
         assert orbit.angleType is mean
         assert orbit.frame is moon.inertialFrame
         assert orbit.mu == moon.mu
@@ -67,7 +66,7 @@ def test_orbits_use_mean_anomaly_frame_mu_and_date(world, design):
         assert orbit.getI() == pytest.approx(i)
         assert orbit.getPerigeeArgument() == pytest.approx(aop)
         assert orbit.getRightAscensionOfAscendingNode() == pytest.approx(raan)
-        # every argument is a plain float, as JCC needs for double
+        # every argument is a plain float (a Java double)
         for value in orbit.args[:6]:
             assert type(value) is float
 

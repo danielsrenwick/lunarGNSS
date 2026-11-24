@@ -15,16 +15,18 @@
 # This script does not import main.py at import time. When numpy unpickles
 # a generation file, pickle imports main.py (for the iterationProblem class)
 # and pymoo by itself. main.py does not start a JVM when it is imported.
-# Generation files made by older versions of main.py (for example the files
-# in generationsOld/) refer to __main__.iterationProblem instead. For those
-# files, load_run() puts main.iterationProblem into __main__ and tries again
-# (see _alias_old_problem_class). Remember that the results in those old
-# files are not valid (see the README).
+# The generation files must be written by main.py with pymoo 0.6. Files
+# written with pymoo 0.4 (for example the files in generationsOld/) refer
+# to pymoo modules that pymoo 0.6 does not have, so they cannot be loaded:
+# load_run() raises Pymoo04FileError for them. Make them again with
+# main.py. (The results in generationsOld/ are not valid anyway, see the
+# README.)
 
 import argparse
 import glob
 import os
 import re
+import types
 
 import numpy as np
 import pandas as pd
@@ -71,43 +73,46 @@ def find_generation_files(generations_dir):
     return files
 
 
-def _alias_old_problem_class():
-    """Makes __main__.iterationProblem refer to main.iterationProblem.
+class Pymoo04FileError(RuntimeError):
+    """A generation file was written by pymoo 0.4 and cannot be loaded."""
 
-    The old main.py ran the optimisation with the problem class defined in
-    the script itself, so its generation files refer to the class as
-    __main__.iterationProblem. The old dataPrep.py found it because it ran
-    "from main import iterationProblem" as a script. Returns True if the
-    name was added, and False if __main__ already had it.
+
+def _is_pymoo04_error(error):
+    """True if error shows that a pickle refers to a pymoo 0.4 name.
+
+    pymoo 0.4 kept its classes in modules (pymoo.model.*,
+    pymoo.algorithms.ctaea, pymoo.util.termination.*, ...) that pymoo 0.6
+    does not have. A missing submodule of pymoo means that pymoo itself was
+    found, so the file needs a pymoo version that is not installed. If
+    pymoo itself is missing, the name is "pymoo" and the error is not
+    changed. A class that moved out of a module that still exists gives an
+    AttributeError that names that pymoo module.
     """
-    import __main__
-    if hasattr(__main__, "iterationProblem"):
-        return False
-    # imported here, and only when an old file needs it: main.py needs
-    # pymoo, which unpickling a generation file needs anyway
-    from main import iterationProblem
-    __main__.iterationProblem = iterationProblem
-    return True
+    if isinstance(error, ModuleNotFoundError):
+        return bool(error.name) and error.name.startswith("pymoo.")
+    if isinstance(error, AttributeError):
+        # Python 3.10 and later give the module in error.obj
+        module = getattr(error, "obj", None)
+        if isinstance(module, types.ModuleType):
+            return module.__name__.split(".")[0] == "pymoo"
+        return re.search(r"module 'pymoo[.']", str(error)) is not None
+    return False
 
 
 def load_run(path):
-    """Loads the pymoo algorithm object saved in one generation file."""
+    """Loads the pymoo algorithm object saved in one generation file.
+
+    Raises Pymoo04FileError if the file was written by pymoo 0.4.
+    """
     try:
         run, = np.load(path, allow_pickle=True).flatten()
-    except AttributeError as error:
-        # an old file that refers to __main__.iterationProblem
-        if "iterationProblem" not in str(error):
+    except (ModuleNotFoundError, AttributeError) as error:
+        if not _is_pymoo04_error(error):
             raise
-        try:
-            added = _alias_old_problem_class()
-        except ImportError as import_error:
-            raise RuntimeError(
-                "%s refers to __main__.iterationProblem (a file from an older "
-                "main.py), and main.py could not be imported to load it: %s" %
-                (path, import_error))
-        if not added:
-            raise
-        run, = np.load(path, allow_pickle=True).flatten()
+        raise Pymoo04FileError(
+            "%s was written by pymoo 0.4 and cannot be loaded with pymoo "
+            "0.6 (%s). Make the generation files again with main.py." %
+            (path, error)) from error
     return run
 
 
@@ -156,10 +161,17 @@ def load_generations(generations_dir, first=FIRST_GENERATION, last=None):
 
 
 def pbi_decomposition(theta):
-    """Returns pymoo's PBI decomposition with the utopian point at the origin."""
+    """Returns pymoo's PBI decomposition with the utopian point at the origin.
+
+    Decomposition.do() of pymoo 0.6 (pymoo/core/decomposition.py) sets the
+    ideal point to zeros when it is not given, as pymoo 0.4 did, and the
+    utopian point to the ideal point minus eps. With eps=0 the utopian
+    point is the origin, so the Decomp values have the same definition as
+    with pymoo 0.4.
+    """
     # pymoo is imported here, so that importing this module does not need it
-    from pymoo.factory import get_decomposition
-    return get_decomposition("pbi", theta=theta, eps=0)
+    from pymoo.decomposition.pbi import PBI
+    return PBI(theta=theta, eps=0.0)
 
 
 def filter_designs(df):
