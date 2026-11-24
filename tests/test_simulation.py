@@ -360,17 +360,17 @@ def _completed(n_sats=8, radius=9.0e6, n_dates=60, step=600.0):
 def test_measure_is_the_old_pipeline():
     result, sma, times = _completed()
     stations = _stations()
-    penalty, fraction, mask = 1.0e6, 0.4, math.radians(5.0)
+    penalty, harmonics, mask = 1.0e6, 1, math.radians(5.0)
     out = score(result, sma, times, stations, MU, 8,
                            min_elevation=mask, penalty=penalty,
-                           max_fraction=fraction)
+                           harmonics=harmonics)
 
     # the same steps, written out as constellationAnalysis had them
     GDoP, HDoP, _ = dop.dop_series(result.bodyPos, stations.stationPos,
                                    stations.stationEnu, mask)
     periods = 2.0 * np.pi * np.sqrt(sma**3 / MU)
     dvs = dv.station_keeping_dv(times, result.inertialPos,
-                                result.inertialVel, periods, MU, fraction)
+                                result.inertialVel, periods, MU, harmonics)
     dvs = np.where(np.isnan(dvs), float(penalty), dvs)
     expected = [float(dop.dop_statistic(GDoP, penalty)),
                 float(dop.dop_statistic(HDoP, penalty)),
@@ -389,7 +389,7 @@ def test_measure_gives_the_penalty_for_a_nan_delta_v(monkeypatch):
     monkeypatch.setattr(dv, "phase_dv", lambda *args: np.zeros(8))
     out = score(result, sma, times, _stations(), MU, 8,
                            min_elevation=0.0, penalty=800.0,
-                           max_fraction=0.5)
+                           harmonics=2)
     assert out[2] == 100.0
 
 
@@ -398,7 +398,7 @@ def test_measure_uses_the_mask_and_the_penalty():
     # 3 satellites: no point sees 4, so both statistics are the penalty
     out = score(result, sma, times, _stations(), MU, 3,
                            min_elevation=0.0, penalty=321.0,
-                           max_fraction=0.5)
+                           harmonics=2)
     assert out[0] == pytest.approx(321.0) and out[1] == pytest.approx(321.0)
 
 
@@ -414,22 +414,23 @@ def test_measure_passes_the_mask_to_the_dop(monkeypatch):
 
     monkeypatch.setattr(dop, "dop_series", spy)
     score(result, sma, times, _stations(), MU, 8,
-                     min_elevation=0.25, penalty=1e6, max_fraction=0.5)
+                     min_elevation=0.25, penalty=1e6, harmonics=2)
     assert masks == [0.25]
 
 
-def test_measure_reads_the_semi_major_axis_for_the_window():
-    # the averaging window is one period of the given semi-major axis, so
-    # another sma gives another delta v when the orbit drifts. The drift
-    # is quadratic: a linear drift is extrapolated exactly from any window
+def test_measure_reads_the_semi_major_axis_for_the_fit():
+    # the harmonics of the fit are those of the period of the given
+    # semi-major axis, so another sma gives another delta v when the orbit
+    # drifts. The drift is quadratic: the fit gives the slope of a linear
+    # drift exactly with any harmonics
     result, sma, times = _completed()
     growth = 1.0 + 1e-3 * (times / times[-1])**2
     result = result._replace(inertialPos=result.inertialPos *
                              growth[:, None, None])
-    # both periods (about 1.9 h and 3.5 h) are shorter than half the run
+    # both periods (about 1.9 h and 3.5 h) are resolved by the samples
     out = [score(result, a, times, _stations(), MU, 8,
                             min_elevation=0.0, penalty=1e6,
-                            max_fraction=0.5)[2]
+                            harmonics=2)[2]
            for a in (sma * 0.2, sma * 0.3)]
     assert out[0] != out[1]
 
@@ -441,7 +442,7 @@ def test_measure_keeps_the_raw_values(monkeypatch):
     monkeypatch.setattr(dv, "calc_dv",
                         lambda *args, **kwargs: np.array([np.nan] + [0.25] * 7))
     monkeypatch.setattr(dv, "phase_dv", lambda *args: np.zeros(8))
-    kwargs = dict(min_elevation=0.1, penalty=800.0, max_fraction=0.5)
+    kwargs = dict(min_elevation=0.1, penalty=800.0, harmonics=2)
     stations = _stations()
     m = simulation.measure(result, sma, times, stations, MU, 8, **kwargs)
     assert [m.gdop_3sigma, m.hdop_3sigma, m.mean_dv, m.t] == (
@@ -462,7 +463,7 @@ def test_measure_refuses_a_failed_propagation():
     with pytest.raises(ValueError, match="crashed"):
         score(result._replace(failed=True, reason="crashed"), sma,
                          times, _stations(), MU, 8, min_elevation=0.0,
-                         penalty=1.0, max_fraction=0.5)
+                         penalty=1.0, harmonics=2)
 
 
 # ---------------------------------------------------------------------------

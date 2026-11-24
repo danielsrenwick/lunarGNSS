@@ -51,8 +51,12 @@ RUN_SETTINGS_FILE = "settings.yaml"
 #   4  the delta v does not count a turn of all the orbits together about
 #      the lunar pole, and it counts the phase drift of each satellite
 #      relative to the others (dv.py)
+#   5  the delta v takes the drift of the elements from a least-squares
+#      fit over all the samples, not from the means of a start and an end
+#      window (dv.py); delta_v.window_max_fraction is replaced by
+#      delta_v.harmonics
 # A settings file without the key (config.yaml) is read as this version
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # the first version with the delta v in km/s per year. An older stored
 # run has the delta v in km/s for the run, so its generations cannot be
 # compared with the new values (see read_settings)
@@ -129,8 +133,24 @@ class Moon(_Section):
 
 
 class DeltaV(_Section):
-    # 0.5 is the largest value at which the two windows cannot overlap
-    window_max_fraction: Annotated[float, Field(gt=0, le=0.5)]
+    @model_validator(mode="before")
+    @classmethod
+    def _removed(cls, data):
+        if isinstance(data, dict) and "window_max_fraction" in data:
+            raise ValueError(
+                "delta_v.window_max_fraction is no longer a setting: the "
+                "delta v now fits the elements over all the samples, "
+                "without averaging windows. Use delta_v.harmonics instead "
+                "(the number of harmonics of the orbital period in the fit, "
+                "2 by default)")
+        return data
+
+    # number of harmonics of the orbital period in the least-squares fit
+    # of the elements (dv.secular_ends). 0 fits only the constant, the
+    # drift and the half-month term of the Earth. A harmonic that the
+    # samples cannot resolve is not used, so a large value gives no error,
+    # but more than 20 is most probably a mistake
+    harmonics: Annotated[int, Field(ge=0, le=20)]
 
 
 class Satellite(_Section):

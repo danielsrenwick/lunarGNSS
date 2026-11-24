@@ -217,11 +217,11 @@ Measurements = namedtuple(
 #   t              number of satellites of the design
 #   min_elevation  elevation mask (rad)
 #   penalty        constraints.penalty of the settings file
-#   max_fraction   delta_v.window_max_fraction of the settings file
+#   harmonics      delta_v.harmonics of the settings file
 # The objectives use the same expressions as before, so they are the same
 # bit for bit
 def measure(result, sma, times, stations, mu, t, *, min_elevation, penalty,
-            max_fraction):
+            harmonics):
     if result.failed:
         raise ValueError("measure() needs a completed propagation, not one "
                          "that failed (%s)" % (result.reason, ))
@@ -236,13 +236,13 @@ def measure(result, sma, times, stations, mu, t, *, min_elevation, penalty,
     threeSigHDoP = dop.dop_statistic(HDoP, penalty)
 
     # station-keeping delta v rate of each satellite (km/s per year). The
-    # averaging period is the Keplerian period of the initial orbit of
-    # each satellite
+    # harmonics of the fit are those of the Keplerian period of the initial
+    # orbit of each satellite
     initialA = np.asarray(sma, dtype=float)
     periods = 2.0 * np.pi * np.sqrt(initialA**3 / mu)
     rawDvs = dv.station_keeping_dv(times, result.inertialPos,
                                    result.inertialVel, periods, mu,
-                                   max_fraction)
+                                   harmonics)
     # calc_dv() gives NaN for an orbit that is no longer a closed ellipse;
     # such a satellite gets the penalty (not scaled to one year)
     dvs = np.where(np.isnan(rawDvs), float(penalty), rawDvs)

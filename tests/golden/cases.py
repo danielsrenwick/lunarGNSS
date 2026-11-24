@@ -50,7 +50,7 @@ SETTINGS = {
     ("simulation", "min_elevation_deg"): 10.0,
     ("simulation", "station_altitude"): 0.0,
     ("moon", "flattening"): 0.0012,
-    ("delta_v", "window_max_fraction"): 0.5,
+    ("delta_v", "harmonics"): 2,
     ("satellite", "mass"): 250.0,
     ("constraints", "penalty"): 1.0e6,
     ("constraints", "max_satellites"): 60,

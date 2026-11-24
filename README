@@ -104,7 +104,7 @@ What each design costs
 - The simulated time of each design is simulation.duration, in seconds
   (14 days = 1209600.0; for 28 days, about one sidereal month, use
   2419200.0). The DOP sample times are 0, step_size, ... below duration,
-  the propagation chunks and the delta v windows follow from them, and the
+  the propagation chunks and the delta v fit follow from them, and the
   cost of a design grows linearly with the duration. duration must be at
   least 2 * step_size.
 - Each satellite is propagated one day at a time (all the satellites go
@@ -189,8 +189,11 @@ as a rate in km/s per year, with the limits constraints.max_dv_per_year
 and results.max_dv_per_year (they were max_dv, in km/s for one run).
 Version 4 has the delta v without the common turn of the orbits about the
 lunar pole, and with the phase drift of each satellite (see "Station-keeping
-delta v" below). main.py does not read a settings.yaml of another version,
-so a run of version 3 cannot resume: start it again. For a run
+delta v" below). Version 5 has the delta v from a least-squares fit over
+all the samples, and delta_v.harmonics in place of
+delta_v.window_max_fraction. main.py does not read a settings.yaml of
+another version, so a run of version 3 or 4 cannot resume: start it
+again. For a run
 stored with version 1 or 2, main.py --resume and dataPrep.py stop with
 OldDeltaVError: the delta v definition changed from km/s per run to km/s
 per year, so the generations of that run cannot be compared with new
@@ -235,18 +238,40 @@ default output is results.output (results/results.csv).
 
 Station-keeping delta v
 -----------------------
-The delta v objective compares the mean orbital elements at the start and
-at the end of each run (dv.py). Each mean is an average over one orbital
-period, but over at most half the run (delta_v.window_max_fraction), so
-the two averaging windows never overlap. The drift between the two window
-centres is then extended linearly to the first and the last sample time.
-Thus every design is compared over the same time, whatever its period. For
-a period longer than half the run (a above about 35,700 km for 14 days),
-each window is shorter than one orbit, so part of the short-period
-oscillation stays in the mean elements.
+The delta v objective compares the orbit of each satellite at the start
+and at the end of each run (dv.py). The osculating elements at one instant
+also contain oscillations that come back by themselves and need no burn:
+the short-period terms within each orbit and the long-period term of the
+Earth, at half a sidereal month (13.66 days). So each element of each
+satellite (a, the three components of the eccentricity vector, two angles
+of the orbit normal about its mean direction, and the phase along the
+orbit) is fitted over all the samples by least squares with
+  c0 + c1 tau + the sum of [a_w cos(w t) + b_w sin(w t)]
+where tau goes from -1 at the first to +1 at the last sample. The
+frequencies w are the half month and K harmonics of the Keplerian period
+of the initial orbit (K = delta_v.harmonics, 2 by default). The start and
+end orbits are c0 - c1 and c0 + c1: only the constant and the drift, at
+the first and the last sample time. Thus every design is compared over
+the same time, whatever its period, and the drift is not extended outside
+the run (the old means over a start and an end window were extended to
+the whole run, which doubled the rest of the oscillation).
 
-The eccentricity is averaged as a vector, so the model also sees a turn
-of the line of apsides. The mean e is the length of the mean vector. The
+A term that the samples cannot resolve is not used (dv.fit_frequencies,
+dv.fit_columns): a period of two sample steps or less, a period longer
+than the run (the half month in a run of less than 13.66 days), a second
+column at the same frequency, and a term that makes the variance of the
+fitted drift more than 4 times that of a plain linear fit. The last rule
+removes the first harmonic of an orbit with a period of more than about 7
+days (a above about 36,000 km) in a 14-day run: it is too close to the
+half month. An oscillation with a period that is longer than the run
+cannot be told from a drift. A real-Orekit check of 28-day runs shows such
+a term near one month for eccentric orbits: each half of a 28-day run gives
+about the same rate per year as a 14-day run, but the whole run gives a
+lower rate.
+
+The eccentricity is fitted as a vector, so the model also sees a turn
+of the line of apsides. The start and end e are the lengths of the fitted
+vectors. The
 Earth turns the periapsis of a lunar orbit in the orbit plane: by some
 degrees in 14 days at a = 10,000 km, and by tens of degrees above about
 20,000 km. The cost to turn it back by the angle dw is
@@ -277,8 +302,8 @@ of the satellite, so its node drift and its phase drift are free.
 
 The phase of each satellite along its orbit keeps it in its Walker slot.
 The model takes the phase L - (1 - cos i)(W - W0) (mean longitude L =
-W + w + M, node W) at each sample, averages it over the same windows as
-the other elements and extends its drift to the whole run. It then removes
+W + w + M, node W) at each sample and fits it like the other elements. It
+then removes
 the nominal motion of the initial orbit, the move along the orbit that
 the common turn gives (turn cos i), and the mean drift of the
 constellation: a drift of all the satellites together keeps the slots.

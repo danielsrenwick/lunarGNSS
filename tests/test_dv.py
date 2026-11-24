@@ -102,220 +102,6 @@ def test_osculating_elements_retrograde_inclination():
 
 
 # ---------------------------------------------------------------------------
-# averaging_windows
-# ---------------------------------------------------------------------------
-def test_averaging_windows_normal_case():
-    times = np.arange(0.0, 10000.0, 100.0)  # 0 ... 9900
-    first, last = dv.averaging_windows(times, 1000.0)
-
-    assert first.dtype == bool and last.dtype == bool
-    # t - t0 < 1000 -> 0 ... 900 (10 samples)
-    np.testing.assert_array_equal(np.flatnonzero(first), np.arange(10))
-    # t_end - t < 1000 -> 9000 ... 9900 (10 samples), 8900 is excluded
-    np.testing.assert_array_equal(np.flatnonzero(last), np.arange(90, 100))
-
-    # a sample exactly one period from t0 is excluded (strict inequality)
-    first, last = dv.averaging_windows(times, 900.0)
-    np.testing.assert_array_equal(np.flatnonzero(first), np.arange(9))
-    np.testing.assert_array_equal(np.flatnonzero(last), np.arange(91, 100))
-
-
-def test_averaging_windows_period_shorter_than_step():
-    times = np.arange(0.0, 5000.0, 900.0)
-    first, last = dv.averaging_windows(times, 10.0)
-    np.testing.assert_array_equal(np.flatnonzero(first), [0])
-    np.testing.assert_array_equal(np.flatnonzero(last), [len(times) - 1])
-
-
-@pytest.mark.parametrize("period", [0.0, -5.0, float("nan")])
-def test_averaging_windows_degenerate_period_keeps_one_sample(period):
-    times = np.array([0.0, 1.0, 2.0])
-    first, last = dv.averaging_windows(times, period)
-    np.testing.assert_array_equal(first, [True, False, False])
-    np.testing.assert_array_equal(last, [False, False, True])
-
-
-def test_averaging_windows_period_longer_than_span():
-    times = np.array([0.0, 1.0, 2.0])
-    first, last = dv.averaging_windows(times, 100.0)
-    assert first.all()
-    assert last.all()
-
-
-def test_averaging_windows_single_sample():
-    first, last = dv.averaging_windows(np.array([5.0]), 100.0)
-    np.testing.assert_array_equal(first, [True])
-    np.testing.assert_array_equal(last, [True])
-
-
-def test_averaging_windows_empty_raises():
-    with pytest.raises(ValueError):
-        dv.averaging_windows(np.array([]), 1.0)
-
-
-# ---------------------------------------------------------------------------
-# window_length and window_centres
-# ---------------------------------------------------------------------------
-def test_window_length_is_one_period_for_short_periods():
-    times = np.arange(0.0, 14 * 86400.0, 900.0)
-    assert dv.window_length(times, 3600.0) == pytest.approx(3600.0)
-    # exactly half of the span is still allowed
-    span = times[-1] - times[0]
-    assert dv.window_length(times, span / 2) == pytest.approx(span / 2)
-
-
-@pytest.mark.parametrize("period_days", [7.5, 11.6, 14.0, 30.0])
-def test_window_length_is_limited_so_windows_never_overlap(period_days):
-    # periods from half the run to more than the run (R-dv-1 / R-phys-1)
-    times = np.arange(0.0, 14 * 86400.0, 900.0)
-    window = dv.window_length(times, period_days * 86400.0)
-    span = times[-1] - times[0]
-    assert window == pytest.approx(span / 2)
-    first, last = dv.averaging_windows(times, window)
-    assert not np.any(first & last)
-    assert first.any() and last.any()
-
-
-def test_window_length_fraction_and_nan():
-    times = np.arange(0.0, 1000.0, 10.0)  # span 990 s
-    assert dv.window_length(times, 5000.0, max_fraction=0.25) == \
-        pytest.approx(247.5)
-    assert np.isnan(dv.window_length(times, float("nan")))
-    # a single sample: the span and the window are 0, and each mask holds
-    # the one sample
-    assert dv.window_length(np.array([3.0]), 100.0) == 0.0
-
-
-def test_window_centres_are_mean_sample_times():
-    times = np.arange(0.0, 10000.0, 100.0)
-    first, last = dv.averaging_windows(times, 1000.0)
-    c0, c1 = dv.window_centres(times, first, last)
-    assert c0 == pytest.approx(450.0)
-    assert c1 == pytest.approx(9450.0)
-
-
-# ---------------------------------------------------------------------------
-# extrapolate_elements
-# ---------------------------------------------------------------------------
-def test_extrapolate_elements_linear_in_time():
-    start = (7000e3, 0.02, 0.5, normal(0.5, 0.0))
-    end = (7100e3, 0.03, 0.6, normal(0.5, 0.0))
-    a, e, i, h = dv.extrapolate_elements(start, end, 100.0, 300.0, 400.0)
-    # s = (400 - 100) / (300 - 100) = 1.5
-    assert float(a) == pytest.approx(7150e3)
-    assert float(e) == pytest.approx(0.035)
-    assert float(i) == pytest.approx(0.65)
-    np.testing.assert_allclose(h, normal(0.5, 0.0), atol=1e-12)
-
-    # backwards in time to t = 0: s = -0.5
-    a, e, _, _ = dv.extrapolate_elements(start, end, 100.0, 300.0, 0.0)
-    assert float(a) == pytest.approx(6950e3)
-    assert float(e) == pytest.approx(0.015)
-
-    # at the window centres the window means are returned
-    a, _, _, h = dv.extrapolate_elements(start, end, 100.0, 300.0, 300.0)
-    assert float(a) == pytest.approx(7100e3)
-    np.testing.assert_allclose(h, normal(0.5, 0.0), atol=1e-12)
-
-
-def test_extrapolate_elements_turns_the_normal_at_a_constant_rate():
-    i = np.radians(30.0)
-    h0 = np.array([0.0, 0.0, 1.0])
-    h1 = np.array([0.0, np.sin(i), np.cos(i)])
-    start = (7000e3, 0.0, 0.0, h0)
-    end = (7000e3, 0.0, i, h1)
-    for s in (-1.0, 0.5, 2.0, 3.0):
-        _, _, _, h = dv.extrapolate_elements(start, end, 0.0, 1.0, s)
-        assert np.linalg.norm(h) == pytest.approx(1.0)
-        # the normal stays in the plane of h0 and h1 ...
-        assert h[0] == pytest.approx(0.0, abs=1e-15)
-        # ... and turns by s times the angle between them
-        assert float(dv.plane_change_angle(h0, h)) == pytest.approx(
-            abs(s) * i, rel=1e-12)
-
-
-def test_extrapolate_elements_vectorised_and_parallel_normals():
-    h0 = np.array([[0.0, 0.0, 1.0], normal(1.0, 0.0)])
-    # satellite 0 keeps its plane, satellite 1 moves its RAAN by 1 deg
-    h1 = np.array([[0.0, 0.0, 2.0], normal(1.0, np.radians(1.0))])
-    start = (np.array([7e6, 8e6]), np.array([0.0, 0.1]), np.zeros(2), h0)
-    end = (np.array([7e6, 8e6]), np.array([0.0, 0.1]), np.zeros(2), h1)
-    a, e, _, h = dv.extrapolate_elements(start, end, 0.0, 1.0, 2.0)
-    assert h.shape == (2, 3)
-    assert np.all(np.isfinite(h))
-    np.testing.assert_allclose(h[0], [0.0, 0.0, 1.0], atol=1e-15)
-    angle = dv.plane_change_angle(h0[1], h1[1])
-    assert float(dv.plane_change_angle(h0[1], h[1])) == pytest.approx(
-        2 * angle, rel=1e-12)
-
-
-def test_extrapolate_elements_eccentricity_stops_at_zero():
-    start = (7e6, 0.010, 0.0, [0.0, 0.0, 1.0])
-    end = (7e6, 0.004, 0.0, [0.0, 0.0, 1.0])
-    _, e, _, _ = dv.extrapolate_elements(start, end, 0.0, 1.0, 2.0)
-    assert float(e) == 0.0
-
-
-def test_extrapolate_elements_without_baseline_returns_start():
-    start = (7e6, 0.01, 0.2, [0.0, 0.0, 1.0])
-    end = (7.1e6, 0.02, 0.3, [0.0, 1.0, 0.0])
-    a, e, i, h = dv.extrapolate_elements(start, end, 5.0, 5.0, 100.0)
-    assert float(a) == 7e6 and float(e) == 0.01 and float(i) == 0.2
-    np.testing.assert_allclose(h, [0.0, 0.0, 1.0])
-
-
-# ---------------------------------------------------------------------------
-# mean_elements
-# ---------------------------------------------------------------------------
-def test_mean_elements_removes_short_period_oscillation():
-    # synthetic osculating elements: a constant mean value plus an
-    # oscillation at twice the orbital frequency (a typical short-period
-    # term). The average over exactly one period gives the mean value back.
-    period = 7200.0
-    times = np.arange(0.0, 3 * period, 60.0)
-    first, last = dv.averaging_windows(times, period)
-    phase = 2 * np.pi * times / period
-
-    a = 3000e3 + 5e3 * np.sin(2 * phase)
-    e = 0.01 + 0.002 * np.cos(2 * phase)
-    i = np.radians(50.0) + 1e-3 * np.sin(2 * phase)
-    h = np.tile(normal(np.radians(50.0), 0.0), (times.size, 1))
-
-    for mask in (first, last):
-        aMean, eMean, iMean, hMean = dv.mean_elements(
-            a[mask], e[mask], i[mask], h[mask])
-        assert aMean == pytest.approx(3000e3, rel=1e-12)
-        assert eMean == pytest.approx(0.01, rel=1e-10)
-        assert iMean == pytest.approx(np.radians(50.0), rel=1e-12)
-        np.testing.assert_allclose(hMean, normal(np.radians(50.0), 0.0),
-                                   atol=1e-12)
-
-    # a single osculating sample is far from the mean value
-    assert abs(a[first][15] - 3000e3) > 1e3
-
-
-def test_mean_elements_renormalises_normal_and_handles_satellites():
-    # two samples, two satellites
-    a = np.array([[1.0, 10.0], [3.0, 30.0]])
-    e = np.array([[0.1, 0.2], [0.3, 0.4]])
-    i = np.array([[0.5, 1.0], [0.7, 1.2]])
-    h = np.array([
-        [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-        [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-    ])
-
-    aMean, eMean, iMean, hMean = dv.mean_elements(a, e, i, h)
-
-    np.testing.assert_allclose(aMean, [2.0, 20.0])
-    np.testing.assert_allclose(eMean, [0.2, 0.3])
-    np.testing.assert_allclose(iMean, [0.6, 1.1])
-    assert hMean.shape == (2, 3)
-    np.testing.assert_allclose(np.linalg.norm(hMean, axis=-1), 1.0)
-    np.testing.assert_allclose(hMean[0], [np.sqrt(0.5), np.sqrt(0.5), 0.0])
-    np.testing.assert_allclose(hMean[1], [0.0, 0.0, 1.0])
-
-
-# ---------------------------------------------------------------------------
 # plane_change_angle
 # ---------------------------------------------------------------------------
 def test_plane_change_angle_pure_raan_change():
@@ -636,19 +422,6 @@ def test_calc_dv_uses_the_mean_eccentricity_for_the_apsidal_turn():
         float(hohmann) + apsidal_cost(a, 0.2, np.pi / 2), rel=1e-12)
 
 
-def test_turn_direction_constant_rate_and_degenerate_cases():
-    d0 = np.array([2.0, 0.0, 0.0])
-    d1 = np.array([0.0, 3.0, 0.0])
-    for s in (0.0, 0.5, 1.0, 1.5):
-        u = dv.turn_direction(d0, d1, s)
-        np.testing.assert_allclose(
-            u, [np.cos(s * np.pi / 2), np.sin(s * np.pi / 2), 0.0],
-            atol=1e-15)
-    np.testing.assert_array_equal(dv.turn_direction(d0, 5 * d0, 2.0),
-                                  [1.0, 0.0, 0.0])
-    assert np.all(np.isnan(dv.turn_direction(np.zeros(3), d1, 1.0)))
-
-
 # ---------------------------------------------------------------------------
 # station_keeping_dv with a turning line of apsides
 # ---------------------------------------------------------------------------
@@ -686,12 +459,13 @@ def test_station_keeping_dv_charges_a_slow_apsidal_turn():
     period = 2 * np.pi * np.sqrt(a**3 / MU)
 
     result = dv.correction_dv(times, pos[:, None], vel[:, None],
-                              np.array([period]), MU, 0.5)
+                              np.array([period]), MU, 2)
 
-    # the only cost is the apsidal turn; the window means of a turning
-    # vector are slightly shorter than e, so the tolerance is 1e-4
+    # the only cost is the apsidal turn. The fit of the components of a
+    # turning vector gives the ends of a chord, not of the arc, so the
+    # cost is too large by at most about dw^2 / 60 (1.3e-4 here)
     assert result.shape == (1,)
-    assert result[0] == pytest.approx(apsidal_cost(a, e, dw), rel=1e-4)
+    assert result[0] == pytest.approx(apsidal_cost(a, e, dw), rel=2e-4)
     # by hand: p = 7280 km, sqrt(mu / p) = 820.8 m/s,
     # 2 x 820.8 x 0.3 x sin(2.5 deg) = 21.5 m/s
     assert result[0] == pytest.approx(0.0215, rel=1e-2)
@@ -699,7 +473,7 @@ def test_station_keeping_dv_charges_a_slow_apsidal_turn():
     # the same orbit without the turn costs nothing
     pos, vel = kepler_states(times, a, e, i, raan, 1.0)
     still = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
-                                  np.array([period]), MU, 0.5)
+                                  np.array([period]), MU, 2)
     assert still[0] == pytest.approx(0.0, abs=1e-9)
 
 
@@ -710,7 +484,7 @@ def test_station_keeping_dv_circular_orbit_gives_no_nan():
     pos, vel = kepler_states(times, a, 0.0, i, 0.2, 0.0)
     period = 2 * np.pi * np.sqrt(a**3 / MU)
     result = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
-                                   np.array([period]), MU, 0.5)
+                                   np.array([period]), MU, 2)
     assert np.isfinite(result[0])
     assert result[0] == pytest.approx(0.0, abs=1e-9)
 
@@ -771,11 +545,11 @@ def test_station_keeping_dv_short_runs_and_a_nan_satellite():
         pos, vel = np.stack([p1, p2, p3], 1), np.stack([v1, v2, v3], 1)
         for per in (period, 1e9, np.nan):
             result = dv.station_keeping_dv(times, pos, vel,
-                                           np.array([per] * 3), MU, 0.5)
+                                           np.array([per] * 3), MU, 2)
             assert np.all(np.isfinite(result[:2]))
             assert np.isnan(result[2])
             alone = dv.station_keeping_dv(times, pos[:, :2], vel[:, :2],
-                                          np.array([per] * 2), MU, 0.5)
+                                          np.array([per] * 2), MU, 2)
             np.testing.assert_array_equal(result[:2], alone)
             if count == 1:
                 # one sample: nothing has drifted
@@ -821,7 +595,7 @@ def test_station_keeping_dv_is_the_correction_per_year(monkeypatch):
     pos, vel = np.stack([pos, pos], 1), np.stack([vel, vel], 1)
     period = 2 * np.pi * np.sqrt(8000e3**3 / MU)
     result = dv.station_keeping_dv(times, pos, vel, np.array([period] * 2),
-                                   MU, 0.5)
+                                   MU, 2)
     assert result[0] == 0.05 * (dv.YEAR / (times[-1] - times[0]))
     assert np.isnan(result[1])
 
@@ -851,8 +625,8 @@ def test_same_linear_drift_over_14_and_28_days_gives_the_same_rate():
     runs = {}
     for days in (14, 28):
         args = linear_inclination_drift(days, rate)
-        runs[days] = (dv.correction_dv(*args, MU, 0.5)[0],
-                      dv.station_keeping_dv(*args, MU, 0.5)[0], args[0])
+        runs[days] = (dv.correction_dv(*args, MU, 2)[0],
+                      dv.station_keeping_dv(*args, MU, 2)[0], args[0])
     total14, rate14, times14 = runs[14]
     total28, rate28, times28 = runs[28]
     assert total28 / total14 == pytest.approx(
@@ -888,7 +662,7 @@ def test_same_linear_semi_major_axis_drift_gives_the_same_rate():
                         np.zeros_like(u)], -1)
         period = 2 * np.pi * np.sqrt(a0**3 / mu)
         rates.append(dv.station_keeping_dv(times, pos[:, None], vel[:, None],
-                                           np.array([period]), mu, 0.5)[0])
+                                           np.array([period]), mu, 2)[0])
     assert rates[1] == pytest.approx(rates[0], rel=1e-4)
     # by hand: 2 m per day for a year is 730.5 m, and 730.5 v / (2 a)
     # with v = 904.2 m/s and a = 6000 km is 0.055 m/s per year
@@ -1059,10 +833,13 @@ def test_common_node_drift_of_all_planes_costs_nothing(e):
                 pos[k, j], vel[k, j] = p[0], v[0]
         periods = np.full(6, 2 * np.pi / n)
 
-    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
-    # the window means of a turning eccentricity vector leave about 1e-8
-    # km/s (0.01 mm/s) for e = 0.2, which is 4e-7 of the old cost
-    np.testing.assert_allclose(result, 0.0, atol=1e-9 if e == 0.0 else 1e-7)
+    result = dv.correction_dv(times, pos, vel, periods, MU, 2)
+    # the fit of the normal (tangent_coordinates) is exact for a turn on a
+    # great circle, but a node turn moves the normal on a cone about the
+    # pole, and the fit of the components of the eccentricity vector gives
+    # a chord. Less than 1e-6 km/s (1 mm/s) stays for e = 0.2, which is
+    # 5e-5 of the old cost
+    np.testing.assert_allclose(result, 0.0, atol=1e-9 if e == 0.0 else 1e-6)
 
     planeOnly = float(dv.calc_dv(a, e, normal(i, 0.0), a, e,
                                  normal(i, shift), MU))
@@ -1084,7 +861,7 @@ def test_one_plane_turning_differently_is_charged():
     pos, vel, periods = walker_circular(times, a, i, raan0, shifts, u0,
                                         [0.0] * 6)
 
-    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(times, pos, vel, periods, MU, 2)
 
     rest = shifts - np.radians(1.0)
     phase = np.cos(i) * rest
@@ -1093,10 +870,10 @@ def test_one_plane_turning_differently_is_charged():
                                  normal(i, x), MU)) for x in rest]
     expected = np.array(expected) + (2.0 / 3.0) * a * np.abs(
         phase) / span / 1000
-    # the window means turn the normal on a great circle, not about the
-    # pole, so the node changes agree to about 1e-6 of the turn; the
-    # search finds the turn to about 1e-9 rad
-    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-8)
+    # the fit turns the normal on a great circle, not on the cone about
+    # the pole, so the costs agree to about 2e-5; the search finds the
+    # turn to about 1e-9 rad
+    np.testing.assert_allclose(result, expected, rtol=5e-5, atol=1e-8)
     # the plane that turns differently pays the most
     assert result[4] > 100 * result[0] > 0.0
 
@@ -1114,7 +891,7 @@ def test_common_drift_along_the_orbits_costs_nothing():
     raan0, u0 = walker_layout(2, 3)
     pos, vel, periods = walker_circular(TIMES14, a, i, raan0, [0.0] * 6,
                                         u0, [0.05] * 6)
-    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 2)
     np.testing.assert_allclose(result, 0.0, atol=1e-12)
 
 
@@ -1131,7 +908,7 @@ def test_one_satellite_drifting_ahead_is_charged_with_the_formula():
     pos, vel, periods = walker_circular(times, a, i, raan0, [0.0] * 6, u0,
                                         extra)
 
-    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(times, pos, vel, periods, MU, 2)
 
     errors = np.array([0.02 * 5 / 6] + [0.02 / 6] * 5)
     expected = (2.0 / 3.0) * a * errors / span / 1000
@@ -1139,7 +916,7 @@ def test_one_satellite_drifting_ahead_is_charged_with_the_formula():
     # by hand for satellite 0: (2/3) x 7e6 x 0.01667 / 1208700 = 0.0644 m/s
     assert result[0] == pytest.approx(6.44e-5, rel=1e-3)
     # the rate per year is the same correction times YEAR / span
-    rate = dv.station_keeping_dv(times, pos, vel, periods, MU, 0.5)
+    rate = dv.station_keeping_dv(times, pos, vel, periods, MU, 2)
     np.testing.assert_allclose(rate, expected * dv.YEAR / span, rtol=1e-6)
 
 
@@ -1156,9 +933,9 @@ def test_nan_satellites_do_not_change_the_common_means():
         u0, [0.01, 0.0, -0.02, 0.0, 5.0, 5.0])
     pos[100, 4] = np.nan
     vel[:, 5] *= 1.6   # faster than the escape speed
-    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 2)
     alone = dv.correction_dv(TIMES14, pos[:, :4], vel[:, :4], periods[:4],
-                             MU, 0.5)
+                             MU, 2)
     assert np.all(np.isnan(result[4:]))
     assert np.all(np.isfinite(alone)) and np.all(alone > 0.0)
     np.testing.assert_array_equal(result[:4], alone)
@@ -1171,13 +948,13 @@ def test_a_single_satellite_pays_no_node_or_phase_drift():
     a, i = 7000e3, np.radians(55.0)
     pos, vel, periods = walker_circular(TIMES14, a, i, [0.3],
                                         [np.radians(2.0)], [0.0], [0.05])
-    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 2)
     assert result.shape == (1,)
     assert result[0] == pytest.approx(0.0, abs=1e-9)
 
     times, pos, vel, periods = linear_inclination_drift(
         14, np.radians(0.1) / 86400.0, a=a)
-    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(times, pos, vel, periods, MU, 2)
     v = np.sqrt(MU / a)
     assert result[0] == pytest.approx(
         2 * v * np.sin(np.radians(0.1) * (times[-1] / 86400.0) / 2) / 1000,
@@ -1228,7 +1005,7 @@ def test_common_turn_never_costs_more_than_no_turn(monkeypatch):
             pos[k, j], vel[k, j] = p[0], v[0]
     periods = np.full(6, 2 * np.pi / n)
 
-    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    result = dv.correction_dv(times, pos, vel, periods, MU, 2)
 
     noTurn = {}
     best = dv.best_common_turn
@@ -1239,7 +1016,7 @@ def test_common_turn_never_costs_more_than_no_turn(monkeypatch):
         return best(cost, valid, candidates)
 
     monkeypatch.setattr(dv, "best_common_turn", spy)
-    again = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    again = dv.correction_dv(times, pos, vel, periods, MU, 2)
     np.testing.assert_array_equal(again, result)
     assert np.sum(result) <= np.sum(noTurn["cost"])
     assert np.sum(result) < np.sum(noTurn["node"])
@@ -1262,11 +1039,11 @@ def test_common_turn_moves_each_satellite_by_its_own_cos_i():
     vel = np.concatenate([s[1] for s in states], axis=1)
     periods = np.concatenate([s[2] for s in states])
 
-    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
-    # the window means turn each normal on a great circle, not about the
-    # pole, and this differs a little with i: less than 1e-7 km/s stays,
-    # which is less than 1e-5 of the plane change without the turn
-    np.testing.assert_allclose(result, 0.0, atol=2e-7)
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 2)
+    # the fit turns each normal on a great circle, not on the cone about
+    # the pole, and this differs a little with i: less than 1e-6 km/s
+    # stays, which is less than 5e-5 of the plane change without the turn
+    np.testing.assert_allclose(result, 0.0, atol=1e-6)
 
     # without the cos(i) term the phase errors would be (cos(i) - mean)
     # x 2 deg, which costs more than 1e-5 km/s for the satellite at 80 deg
@@ -1274,3 +1051,415 @@ def test_common_turn_moves_each_satellite_by_its_own_cos_i():
     cosines = np.cos(np.radians([30.0, 55.0, 80.0]))
     wrong = dv.phase_dv(a, (cosines - np.mean(cosines)) * shift, span)
     assert wrong[2] > 1e-5
+
+
+# ---------------------------------------------------------------------------
+# least-squares fit of the elements (fit_frequencies, fit_columns,
+# drift_inflation, secular_ends)
+# ---------------------------------------------------------------------------
+STEP = 900.0
+HALF_MONTH = 2 * np.pi / dv.HALF_SIDEREAL_MONTH
+
+
+def run_times(days, step=STEP):
+    return np.arange(0.0, days * 86400.0, step)
+
+
+def window_drift(times, x, period):
+    """The drift over the run as the old code measured it (synthetic
+    reference for the tests): the means over a start and an end window of
+    one period (at most half the run), extended linearly from the window
+    centres to the first and the last sample time."""
+    span = times[-1] - times[0]
+    window = min(period, 0.5 * span)
+    first = (times - times[0]) < window
+    last = (times[-1] - times) < window
+    c0, c1 = np.mean(times[first]), np.mean(times[last])
+    return (np.mean(x[last]) - np.mean(x[first])) * span / (c1 - c0)
+
+
+def test_half_sidereal_month():
+    assert dv.HALF_SIDEREAL_MONTH == 27.321661 * 86400.0 / 2.0
+    assert dv.HALF_SIDEREAL_MONTH / 86400.0 == pytest.approx(13.66, abs=1e-2)
+
+
+def test_fit_frequencies_keeps_the_resolved_terms():
+    times = run_times(14)
+    # the half month first, then k = 1..K
+    assert dv.fit_frequencies(times, 10000.0, 2) == pytest.approx(
+        [HALF_MONTH, 2 * np.pi / 10000.0, 4 * np.pi / 10000.0], rel=1e-15)
+    assert dv.fit_frequencies(times, 10000.0, 0) == [HALF_MONTH]
+    # 3000 s: the second harmonic (1500 s) is not more than two steps
+    assert dv.fit_frequencies(times, 3000.0, 2) == pytest.approx(
+        [HALF_MONTH, 2 * np.pi / 3000.0])
+    # exactly two steps is the Nyquist frequency: not used
+    assert dv.fit_frequencies(times, 2 * STEP, 1) == [HALF_MONTH]
+    # a period longer than the span (20 days) is not used
+    assert dv.fit_frequencies(times, 20 * 86400.0, 2) == pytest.approx(
+        [HALF_MONTH, 2 * np.pi / (10 * 86400.0)])
+    # no usable period: only the half month
+    for period in (np.nan, 0.0, -5.0):
+        assert dv.fit_frequencies(times, period, 2) == [HALF_MONTH]
+
+
+def test_fit_frequencies_of_short_runs():
+    # a run shorter than the half month does not have it
+    assert dv.fit_frequencies(run_times(7), 10000.0, 1) == pytest.approx(
+        [2 * np.pi / 10000.0])
+    # one, two and three samples resolve no term
+    for count in (1, 2, 3):
+        assert dv.fit_frequencies(np.arange(count) * STEP, 1000.0, 2) == []
+
+
+def test_fit_columns_constant_drift_and_terms():
+    times = run_times(14)
+    design = dv.fit_columns(times, 10000.0, 2)
+    assert design.shape == (times.size, 8)
+    np.testing.assert_array_equal(design[:, 0], 1.0)
+    # tau goes from -1 at the first to +1 at the last sample
+    assert (design[0, 1], design[-1, 1]) == (-1.0, 1.0)
+    np.testing.assert_allclose(design[:, 1],
+                               2 * times / times[-1] - 1.0, atol=1e-15)
+    np.testing.assert_array_equal(design[:, 2], np.cos(HALF_MONTH * times))
+    np.testing.assert_array_equal(design[:, 7],
+                                  np.sin(4 * np.pi / 10000.0 * times))
+    # one sample: the constant only
+    np.testing.assert_array_equal(dv.fit_columns([5.0], 10000.0, 2), [[1.0]])
+    with pytest.raises(ValueError):
+        dv.fit_columns([], 10000.0, 2)
+
+
+def test_fit_columns_drops_a_second_column_of_the_same_frequency():
+    # the orbital period is the half month: its first harmonic is the
+    # half-month term again, and the matrix would not have full rank
+    times = run_times(14)
+    design = dv.fit_columns(times, dv.HALF_SIDEREAL_MONTH, 1)
+    assert design.shape == (times.size, 4)
+    assert np.linalg.matrix_rank(design) == 4
+
+
+def test_drift_inflation():
+    times = run_times(14)
+    # the constant and the drift alone: 1 by definition
+    assert dv.drift_inflation(dv.fit_columns(times, 10000.0, 0)[:, :2]) == (
+        pytest.approx(1.0, rel=1e-12))
+    # terms of many periods in the run hardly change the drift; the half
+    # month, almost as long as the run, more than doubles its variance
+    short = dv.fit_columns(times, 10000.0, 2)
+    assert dv.drift_inflation(np.delete(short, [2, 3], axis=1)) == (
+        pytest.approx(1.0, abs=1e-3))
+    assert dv.drift_inflation(short) == pytest.approx(2.28, abs=0.01)
+
+
+@pytest.mark.parametrize("a_km, columns", [
+    (5000.0, 8), (20000.0, 8), (35000.0, 8), (40000.0, 6), (50000.0, 6)])
+def test_fit_columns_drops_a_term_that_hides_the_drift(a_km, columns):
+    # above a period of about 7 days the first harmonic is so close to the
+    # half month that the two together make the drift uncertain; then the
+    # first harmonic is not used. The rest always stays within the limit
+    times = run_times(14)
+    period = 2 * np.pi * np.sqrt((a_km * 1e3)**3 / MU)
+    design = dv.fit_columns(times, period, 2)
+    assert design.shape[1] == columns
+    assert dv.drift_inflation(design) <= dv.DRIFT_INFLATION_LIMIT
+    # with the first harmonic too, the limit would be exceeded
+    if columns == 6:
+        w = 2 * np.pi / period
+        full = np.column_stack([design[:, :4], np.cos(w * times),
+                                np.sin(w * times), design[:, 4:]])
+        assert dv.drift_inflation(full) > dv.DRIFT_INFLATION_LIMIT
+
+
+def test_secular_ends_recovers_a_pure_linear_drift_exactly():
+    times = run_times(14)
+    series = np.column_stack([7.0e6 - 0.25 * times, 3.0 + 1e-6 * times,
+                              np.full(times.size, -2.0)])
+    for period, harmonics in ((10000.0, 2), (5 * 86400.0, 1), (np.nan, 0)):
+        start, end = dv.secular_ends(times, series, period, harmonics)
+        np.testing.assert_allclose(start, series[0], rtol=1e-14, atol=1e-12)
+        np.testing.assert_allclose(end, series[-1], rtol=1e-14, atol=1e-12)
+    # one series (T,) gives scalars
+    start, end = dv.secular_ends(times, series[:, 1], 10000.0, 2)
+    assert np.shape(start) == ()
+    assert end - start == pytest.approx(1e-6 * times[-1], rel=1e-12)
+
+
+@pytest.mark.parametrize("a_km", [6000.0, 20000.0])
+def test_secular_ends_removes_orbital_and_half_month_terms(a_km):
+    # a linear drift with terms at the orbital period, at half of it and
+    # at the half month, in 14 and 28 day runs. The fit gives the drift
+    # to rounding; the old window means kept part of the oscillation and
+    # doubled it with the linear extension
+    period = 2 * np.pi * np.sqrt((a_km * 1e3)**3 / MU)
+    for days in (14, 28):
+        times = run_times(days)
+        span = times[-1] - times[0]
+        x = (1e-6 * times + 0.05 * np.sin(2 * np.pi * times / period + 0.3) +
+             0.02 * np.cos(4 * np.pi * times / period) +
+             0.1 * np.sin(HALF_MONTH * times + 1.0))
+        start, end = dv.secular_ends(times, x, period, 2)
+        assert (end - start) / (1e-6 * span) == pytest.approx(1.0, abs=1e-12)
+        # the secular part only: the constant is 0 here
+        assert start == pytest.approx(0.0, abs=1e-12)
+        old = window_drift(times, x, period) / (1e-6 * span)
+        assert abs(old - 1.0) > 1e-3
+
+
+def test_secular_ends_old_error_by_hand():
+    # a = 20,000 km (period 2.9 days), 14 days: the old window means give
+    # a drift 5.2 % too small; the fit gives it to rounding
+    period = 2 * np.pi * np.sqrt(20000e3**3 / MU)
+    times = run_times(14)
+    span = times[-1] - times[0]
+    x = (1e-6 * times + 0.05 * np.sin(2 * np.pi * times / period + 0.3) +
+         0.02 * np.cos(4 * np.pi * times / period) +
+         0.1 * np.sin(HALF_MONTH * times + 1.0))
+    assert window_drift(times, x, period) / (1e-6 * span) == pytest.approx(
+        0.948, abs=1e-3)
+    start, end = dv.secular_ends(times, x, period, 2)
+    assert (end - start) / (1e-6 * span) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_secular_ends_with_a_period_slightly_wrong():
+    # the fit uses the Keplerian period of the initial orbit, and the real
+    # mean motion differs a little. With an error of 0.1 % the drift is
+    # still within 0.05 %, far better than the old window means
+    period = 2 * np.pi * np.sqrt(20000e3**3 / MU)
+    times = run_times(14)
+    span = times[-1] - times[0]
+    x = (1e-6 * times + 0.05 * np.sin(2 * np.pi * times / period + 0.3) +
+         0.1 * np.sin(HALF_MONTH * times + 1.0))
+    start, end = dv.secular_ends(times, x, period * 1.001, 2)
+    assert (end - start) / (1e-6 * span) == pytest.approx(1.0, abs=5e-4)
+
+
+@pytest.mark.filterwarnings("error")
+def test_secular_ends_short_runs_and_nan():
+    # two samples: the line through them; one sample: the sample itself
+    x = np.array([[1.0, 5.0], [3.0, 4.0]])
+    start, end = dv.secular_ends([0.0, STEP], x, 1000.0, 2)
+    np.testing.assert_allclose(start, x[0], rtol=1e-15)
+    np.testing.assert_allclose(end, x[1], rtol=1e-15)
+    start, end = dv.secular_ends([0.0], x[:1], 1000.0, 2)
+    np.testing.assert_array_equal(start, x[0])
+    np.testing.assert_array_equal(end, x[0])
+    # a NaN sample makes only its own series NaN
+    times = run_times(2)
+    series = np.column_stack([times, 2 * times])
+    series[3, 0] = np.nan
+    start, end = dv.secular_ends(times, series, 10000.0, 2)
+    assert np.isnan(start[0]) and np.isnan(end[0])
+    assert end[1] - start[1] == pytest.approx(2 * times[-1], rel=1e-12)
+
+
+def test_fit_frequencies_drops_a_harmonic_of_exactly_two_steps():
+    # 19800 s / 11 = 1800 s, two steps. 11 x 2 pi / 19800 x 900 is just
+    # below pi by rounding, so a test of the frequency kept this harmonic,
+    # and its sin column is 0 at every sample except for rounding
+    times = np.arange(24) * STEP
+    frequencies = dv.fit_frequencies(times, 19800.0, 20)
+    assert frequencies == pytest.approx(
+        [k * 2 * np.pi / 19800.0 for k in range(1, 11)], rel=1e-15)
+
+
+def test_fit_columns_drops_a_column_of_rounding_noise(monkeypatch):
+    # a term at the Nyquist frequency: its sin column is 0 except for
+    # rounding. Its part that the other columns cannot give is about its
+    # whole length, so a test relative to its own length kept it. The cos
+    # column (+1, -1, ...) is kept
+    times = np.arange(30) * STEP
+    monkeypatch.setattr(dv, "fit_frequencies",
+                        lambda *args: [np.pi / STEP])
+    noise = np.sin(np.pi / STEP * times)
+    assert 0.0 < np.linalg.norm(noise) < 1e-12
+    design = dv.fit_columns(times, 1.0, 1)
+    assert design.shape == (30, 3)
+    np.testing.assert_array_equal(design[:, 2], np.cos(np.pi * np.arange(30)))
+    assert np.linalg.matrix_rank(design) == 3
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("count", range(1, 40))
+def test_fit_columns_of_short_runs_with_many_harmonics(count):
+    # a short run with many harmonics: there are never more columns than
+    # samples, the matrix has full rank, and the fit gives a finite line
+    times = np.arange(count) * STEP
+    rng = np.random.default_rng(count)
+    series = rng.normal(size=(count, 2)) + np.outer(times, [1e-3, -2e-3])
+    for period in np.linspace(STEP, 40 * STEP, 79):
+        for harmonics in (2, 5, 20):
+            design = dv.fit_columns(times, period, harmonics)
+            assert design.shape[1] <= count
+            assert np.linalg.matrix_rank(design) == design.shape[1]
+            start, end = dv.secular_ends(times, series, period, harmonics)
+            assert np.all(np.isfinite(start)) and np.all(np.isfinite(end))
+
+
+def test_apsidal_chord_error_is_about_dw_squared_over_60():
+    # the eccentricity vector turns at a constant rate by dw. The fitted
+    # components give the ends of a chord, so the apsidal cost (e times
+    # sin(dw / 2), the component across the mean direction) is too large
+    # by about dw^2 / 60 in a run without the half-month term (7 days). In
+    # a 14-day run the half-month term takes a part of the curve
+    for days, dw, limit in ((7, 60.0, None), (7, 15.0, None),
+                            (14, 60.0, 0.01)):
+        times = run_times(days)
+        dw = np.radians(dw)
+        angle = dw * (times / times[-1] - 0.5)
+        x = 0.2 * np.column_stack([np.cos(angle), np.sin(angle)])
+        start, end = dv.secular_ends(times, x, 7200.0, 2)
+        error = abs(end[1]) / (0.2 * np.sin(dw / 2)) - 1.0
+        if limit is None:
+            assert error == pytest.approx(dw**2 / 60, rel=0.05)
+        else:
+            assert 0.0 < error < limit
+
+
+# ---------------------------------------------------------------------------
+# tangent_coordinates
+# ---------------------------------------------------------------------------
+def test_tangent_basis_is_orthonormal():
+    for centre in ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0],
+                   normal(0.7, 2.0), normal(np.pi / 2, 0.1)):
+        p, q = dv.tangent_basis(np.asarray(centre))
+        np.testing.assert_allclose(np.stack([p, q, centre]) @
+                                   np.stack([p, q, centre]).T, np.eye(3),
+                                   atol=1e-15)
+
+
+def test_tangent_coordinates_round_trip_and_great_circle():
+    centre = normal(0.9, 0.4)
+    # a turn on a great circle through centre at a constant rate gives
+    # coordinates that change linearly, with the angle as distance
+    axis = np.cross(centre, [0.0, 0.0, 1.0])
+    axis /= np.linalg.norm(axis)
+    side = np.cross(axis, centre)
+    angles = np.linspace(-0.6, 0.6, 7)
+    unit = (np.cos(angles)[:, None] * centre +
+            np.sin(angles)[:, None] * side)
+    coordinates = dv.tangent_coordinates(unit, centre)
+    np.testing.assert_allclose(np.linalg.norm(coordinates, axis=-1),
+                               np.abs(angles), atol=1e-15)
+    np.testing.assert_allclose(np.diff(coordinates, axis=0),
+                               np.tile(coordinates[-1] - coordinates[-2],
+                                       (6, 1)), atol=1e-15)
+    np.testing.assert_allclose(dv.from_tangent_coordinates(coordinates,
+                                                           centre),
+                               unit, atol=1e-15)
+    # centre itself is the origin, and back
+    np.testing.assert_allclose(
+        dv.tangent_coordinates(centre[None], centre), [[0.0, 0.0]],
+        atol=1e-15)
+    np.testing.assert_array_equal(
+        dv.from_tangent_coordinates(np.zeros((1, 2)), centre), [centre])
+
+
+@pytest.mark.filterwarnings("error")
+def test_tangent_coordinates_of_nan_are_nan():
+    centre = np.full(3, np.nan)
+    assert np.all(np.isnan(dv.tangent_coordinates(np.eye(3), centre)))
+    assert np.all(np.isnan(dv.from_tangent_coordinates(np.zeros((2, 2)),
+                                                       centre)))
+
+
+# ---------------------------------------------------------------------------
+# station_keeping_dv with the fit
+# ---------------------------------------------------------------------------
+def oscillating_inclination(days, drift, amplitude, a=6000e3, step=STEP):
+    """One circular satellite whose inclination drifts linearly by `drift`
+    rad per second and oscillates at the half month with `amplitude` rad
+    and at the orbital period with amplitude / 10."""
+    times = run_times(days, step)
+    n = np.sqrt(MU / a**3)
+    inc = (np.radians(55.0) + drift * times +
+           amplitude * np.sin(HALF_MONTH * times + 0.7) +
+           0.1 * amplitude * np.cos(n * times + 0.2))
+    pos, vel, periods = walker_circular(times, a, 0.0, [0.3], [0.0],
+                                        [0.0], [0.0])
+    raan = 0.3
+    for k in range(times.size):
+        node = np.array([np.cos(raan), np.sin(raan), 0.0])
+        side = np.array([-np.sin(raan) * np.cos(inc[k]),
+                         np.cos(raan) * np.cos(inc[k]), np.sin(inc[k])])
+        u = n * times[k]
+        pos[k, 0] = a * (np.cos(u) * node + np.sin(u) * side)
+        vel[k, 0] = a * n * (-np.sin(u) * node + np.cos(u) * side)
+    return times, pos, vel, periods
+
+
+def test_14_and_28_day_runs_give_the_same_rate_with_a_half_month_term():
+    # the inclination drifts by 0.01 deg per day and oscillates by 0.05 deg
+    # at the half month (and 0.005 deg at the orbital period). The rate per
+    # year of a 14-day and a 28-day run must be the same; the half-month
+    # term needs no station keeping. By hand: v x 0.01 deg x 365.25 with
+    # v = sqrt(mu / a) = 904.2 m/s is 0.0576 km/s per year
+    drift = np.radians(0.01) / 86400.0
+    rates = [dv.station_keeping_dv(*oscillating_inclination(
+        days, drift, np.radians(0.05)), MU, 2)[0] for days in (14, 28)]
+    byHand = np.sqrt(MU / 6000e3) * np.radians(0.01 * 365.25) / 1000
+    assert rates[0] == pytest.approx(byHand, rel=1e-3)
+    assert rates[1] == pytest.approx(byHand, rel=1e-3)
+    assert rates[1] == pytest.approx(rates[0], rel=1e-3)
+
+    # without the half-month term in the fit (a run too short for it is
+    # the same case) the drift of the 14-day run is wrong by about 46 %
+    times, pos, vel, periods = oscillating_inclination(
+        14, drift, np.radians(0.05))
+    design = dv.fit_columns(times, periods[0], 2)
+    _, _, _, h = dv.osculating_elements(pos[:, 0], vel[:, 0], MU)
+    inc = np.arccos(h[:, 2])
+    fitted = np.linalg.lstsq(np.delete(design, [2, 3], axis=1), inc,
+                             rcond=None)[0][1] * 2
+    assert abs(fitted / (drift * times[-1]) - 1.0) > 0.4
+
+
+@pytest.mark.filterwarnings("error")
+def test_station_keeping_dv_with_unresolved_terms_has_no_nan():
+    # periods below two steps, of exactly two steps, longer than the run,
+    # equal to the half month, and NaN: the terms that the samples cannot
+    # resolve are not used, and the result is finite and close to the
+    # drift. The inclination drifts by 0.01 deg per day
+    drift = np.radians(0.01) / 86400.0
+    times, pos, vel, _ = oscillating_inclination(14, drift, 0.0)
+    byHand = np.sqrt(MU / 6000e3) * np.radians(0.01 * 365.25) / 1000
+    for period in (1000.0, 2 * STEP, 30 * 86400.0, dv.HALF_SIDEREAL_MONTH,
+                   np.nan):
+        for harmonics in (0, 2, 20):
+            rate = dv.station_keeping_dv(times, pos, vel,
+                                         np.array([period]), MU,
+                                         harmonics)
+            assert np.isfinite(rate[0])
+            if np.isfinite(period):
+                assert rate[0] == pytest.approx(byHand, rel=1e-3)
+
+
+@pytest.mark.filterwarnings("error")
+def test_fitted_end_eccentricity_of_one_gives_nan():
+    # e grows from 0.1 to 0.95, fast at the start and slowly at the end:
+    # e = 0.1 + 0.85 (2 x - x^2) for x = t / span. Each sample is a closed
+    # ellipse, but the fitted line is 0.1 + 0.85 (x + 1/6) and ends at
+    # e = 0.1 + 0.85 x 7 / 6 = 1.092: the satellite gets NaN (and so the
+    # penalty), and the other satellite is not changed
+    a, i = 8000e3, 1.0
+    times = np.arange(0.0, 14 * 86400.0, 1800.0)
+    x = times / times[-1]
+    e = 0.1 + 0.85 * (2 * x - x**2)
+    pos = np.empty((times.size, 2, 3))
+    vel = np.empty((times.size, 2, 3))
+    for k, t in enumerate(times):
+        p, v = kepler_states([t], a, e[k], i, 0.2, 0.5)
+        pos[k, 0], vel[k, 0] = p[0], v[0]
+        p, v = kepler_states([t], a, 0.1, i, 2.0, 0.5)
+        pos[k, 1], vel[k, 1] = p[0], v[0]
+    periods = np.full(2, 2 * np.pi * np.sqrt(a**3 / MU))
+
+    _, eSamples, _, _ = dv.osculating_elements(pos[:, 0], vel[:, 0], MU)
+    assert eSamples.max() < 0.96
+    start, end = dv.secular_ends(
+        times, dv.eccentricity_vector(pos[:, 0], vel[:, 0], MU), periods[0],
+        2)
+    assert np.linalg.norm(end) == pytest.approx(1.092, abs=2e-3)
+
+    result = dv.correction_dv(times, pos, vel, periods, MU, 2)
+    assert np.isnan(result[0])
+    assert result[1] == pytest.approx(0.0, abs=1e-9)

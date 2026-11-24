@@ -43,9 +43,13 @@ moon:
   # flattening of the lunar ellipsoid
   flattening: 0.0012
 
-# station-keeping delta v: the start and end mean elements are averaged over
-# one orbital period, but each averaging window is at most this fraction of
-# the run. 0.5 is the largest value at which the two windows cannot overlap.
+# station-keeping delta v: each element of each satellite is fitted over all
+# the samples with a constant, a linear drift, `harmonics` harmonics of the
+# orbital period and the half-month term of the Earth (13.66 days). Only the
+# constant and the drift give the start and the end orbit; the periodic
+# terms come back by themselves. A term that the samples cannot resolve (a
+# period of two steps or less, or longer than the run) or that makes the
+# fitted drift too uncertain is not used (dv.py).
 # The delta v includes the cost to turn the line of apsides back (dv.py).
 # A turn of all the orbits together about the lunar pole costs nothing,
 # because it keeps the Walker pattern. The drift of each satellite
@@ -53,7 +57,7 @@ moon:
 # cost. The delta v is a rate in km/s per year: the correction for the run,
 # divided by the run time and multiplied by one year
 delta_v:
-  window_max_fraction: 0.5
+  harmonics: 2
 
 # ---------------------------------------------------------------------------
 # Satellite: assumes a satellite similar to Starlink, 2.8 x 1.4 m

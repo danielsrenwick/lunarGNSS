@@ -178,7 +178,7 @@ def test_penalty_on_crash_below_surface(world):
 
 def test_dv_is_zero_for_unperturbed_two_body_orbits(world, monkeypatch):
     # four days: about three orbital periods (about 33 h at a = 12000 km),
-    # so the start and end averaging windows do not overlap
+    # so the fit of the elements has the orbital harmonics
     monkeypatch.setattr(config.settings.simulation, "duration", 4 * 86400.0)
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     assert result[2] == pytest.approx(0.0, abs=1e-9)
@@ -242,9 +242,9 @@ def test_dv_sees_a_raan_change(world, monkeypatch):
     expected = (6.0 / 9.0) * (
         expected_raan_drift_dv(mu, 6000.0e3, inc, shift) +
         expected_raan_phase_dv(6000.0e3, inc, shift, span))
-    # the whole drift from the first to the last sample is seen, although
-    # the averaging windows (one period, about 11.6 h) are centred inside
-    # the run. The objective is this correction as a rate per year
+    # the whole drift from the first to the last sample is seen: the fit
+    # over all the samples gives the elements at the first and the last
+    # sample time. The objective is this correction as a rate per year
     assert result[2] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
     assert result[2] > 0.005 * dv.YEAR / span
 
@@ -262,8 +262,9 @@ def test_dv_of_a_common_raan_change_is_zero(world, monkeypatch):
 
 def test_dv_not_zero_when_period_longer_than_run(world):
     """R-dv-1: a period longer than the run gave two identical windows and
-    a delta v of exactly 0. The default world runs for 6 hours, and the
-    period of DESIGN (a = 12000 km) is about 33 hours."""
+    a delta v of exactly 0 (with the old window means). The default world
+    runs for 6 hours, and the period of DESIGN (a = 12000 km) is about 33
+    hours: the fit has no orbital harmonic and still sees the drift."""
     shift = math.radians(0.2)
     span = config.settings.simulation.duration - STEP
     linear_raan_drift_hook(world, shift, span, opposite_planes)
@@ -331,7 +332,7 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
 
     result = dv.correction_dv(
         times, pos, vel, periods, mu,
-        config.settings.delta_v.window_max_fraction)
+        config.settings.delta_v.harmonics)
     expected = (expected_raan_drift_dv(mu, a, inc, shift) +
                 expected_raan_phase_dv(a, inc, shift * 2 / 3, span))
     others = expected_raan_phase_dv(a, inc, shift / 3, span)
@@ -339,7 +340,7 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
     # the objective is the same correction as a rate per year
     rate = dv.station_keeping_dv(
         times, pos, vel, periods, mu,
-        config.settings.delta_v.window_max_fraction)
+        config.settings.delta_v.harmonics)
     assert rate[0] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
 
 
@@ -361,7 +362,7 @@ def test_station_keeping_dv_ignores_short_period_oscillation():
 
     result = dv.station_keeping_dv(
         times, pos[:, None], vel[:, None], np.array([period]), mu,
-        config.settings.delta_v.window_max_fraction)
+        config.settings.delta_v.harmonics)
     assert result[0] == pytest.approx(0.0, abs=1e-9)
 
     # check that the test can see the difference: the osculating elements
@@ -388,7 +389,7 @@ def test_station_keeping_dv_uses_mean_elements_per_satellite():
         vel[:, j, 1] = a[j] * n[j] * np.cos(angle)
 
     result = dv.station_keeping_dv(times, pos, vel, periods, mu,
-                                   config.settings.delta_v.window_max_fraction)
+                                   config.settings.delta_v.harmonics)
     assert result.shape == (2, )
     np.testing.assert_allclose(result, 0.0, atol=1e-9)
 
@@ -478,7 +479,7 @@ def test_constellation_analysis_passes_the_settings_down(world, monkeypatch):
     monkeypatch.setattr(s.simulation, "propagation_chunk_samples", 5)
     monkeypatch.setattr(s.simulation, "min_elevation_deg", 7.5)
     monkeypatch.setattr(s.constraints, "penalty", 2.5e6)
-    monkeypatch.setattr(s.delta_v, "window_max_fraction", 0.3)
+    monkeypatch.setattr(s.delta_v, "harmonics", 3)
     monkeypatch.setattr(s.moon, "flattening", 0.0015)
     monkeypatch.setattr(s.satellite, "mass", 321.0)
     monkeypatch.setattr(s.satellite, "srp_area", 2.5)
@@ -539,7 +540,7 @@ def test_constellation_analysis_passes_the_settings_down(world, monkeypatch):
     assert args[3] is Moon and args[4] == Moon.mu and args[5] == N_SATS
     np.testing.assert_array_equal(args[1], [12000.0e3] * N_SATS)
     assert kwargs == {"min_elevation": math.radians(7.5),
-                      "penalty": 2.5e6, "max_fraction": 0.3}
+                      "penalty": 2.5e6, "harmonics": 3}
 
 
 def test_failed_propagation_is_not_scored(world, monkeypatch):
@@ -608,7 +609,7 @@ def test_only_constellation_analysis_reads_the_settings(world, monkeypatch):
 def test_a_non_default_duration_flows_through_the_whole_calculation(
         world, monkeypatch):
     # simulation.duration (seconds) sets the sample times, and so the
-    # propagation chunks, the DOP samples and the delta v windows. 9450 s
+    # propagation chunks, the DOP samples and the delta v fit. 9450 s
     # with 900 s steps gives the 11 samples 0, 900, ..., 9000 (duration
     # itself is not a sample); chunks of 4 samples give 3 chunks
     import orekit_tracks
@@ -617,12 +618,12 @@ def test_a_non_default_duration_flows_through_the_whole_calculation(
     monkeypatch.setattr(config.settings.simulation,
                         "propagation_chunk_samples", 4)
 
-    built, chunks, dopSamples, windows, dates = [], [], [], [], []
+    built, chunks, dopSamples, fits, dates = [], [], [], [], []
     build = orekit_tracks.build_tracks
     advance = orekit_tracks.OrekitSatelliteTrack.advance
     propagate = simulation.propagate_constellation
     series = dop.dop_series
-    window = dv.window_length
+    columns = dv.fit_columns
 
     def spy_build(initialOrbits, Moon, initialDate, times, *args, **kw):
         built.append(np.array(times))
@@ -640,9 +641,9 @@ def test_a_non_default_duration_flows_through_the_whole_calculation(
         dopSamples.append(len(bodyPos))
         return series(bodyPos, *args)
 
-    def spy_window(times, period, max_fraction=0.5):
-        result = window(times, period, max_fraction)
-        windows.append((np.array(times), float(result)))
+    def spy_columns(times, period, harmonics):
+        result = columns(times, period, harmonics)
+        fits.append((np.array(times), result.shape[1]))
         return result
 
     monkeypatch.setattr(orekit_tracks, "build_tracks", spy_build)
@@ -650,7 +651,7 @@ def test_a_non_default_duration_flows_through_the_whole_calculation(
                         spy_advance)
     monkeypatch.setattr(simulation, "propagate_constellation", spy_propagate)
     monkeypatch.setattr(dop, "dop_series", spy_series)
-    monkeypatch.setattr(dv, "window_length", spy_window)
+    monkeypatch.setattr(dv, "fit_columns", spy_columns)
 
     result = analysis.designEvaluation(DESIGN, STEP, POINTS)
 
@@ -662,19 +663,21 @@ def test_a_non_default_duration_flows_through_the_whole_calculation(
     assert [c[1:] for c in chunks[::N_SATS]] == [(0, 3), (4, 7), (8, 10)]
     assert len(chunks) == 3 * N_SATS
     assert dopSamples == [11]
-    # one window per satellite: its period (more than 2.5 hours for
-    # a = 12000 km) is limited to half of the run, 4500 s
-    assert len(windows) == N_SATS
-    for windowTimes, length in windows:
-        np.testing.assert_array_equal(windowTimes, times)
-        assert length == 0.5 * 9000.0
+    # one fit per satellite over all the samples. Its period (more than
+    # 30 hours for a = 12000 km) and the half month of the Earth are
+    # longer than the run (9000 s), so the fit has only the constant and
+    # the drift
+    assert len(fits) == N_SATS
+    for fitTimes, count in fits:
+        np.testing.assert_array_equal(fitTimes, times)
+        assert count == 2
     assert result.completed_fraction == 1.0
     assert result.outcome == analysis.evaluation.Outcome.OK
 
     # another duration gives other values: the run itself changes
     monkeypatch.setattr(config.settings.simulation, "duration", 4 * 3600.0)
-    del windows[:]
+    del fits[:]
     longer = analysis.designEvaluation(DESIGN, STEP, POINTS)
-    assert windows[0][1] == 0.5 * (4 * 3600.0 - 900.0)
+    np.testing.assert_array_equal(fits[0][0], np.arange(16) * 900.0)
     assert (longer.gdop_3sigma, longer.hdop_3sigma) != (
         result.gdop_3sigma, result.hdop_3sigma)

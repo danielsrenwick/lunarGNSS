@@ -7,34 +7,34 @@ back on its original orbit at the end of the simulation.
 
 The steps are:
   1. osculating_elements()  a, e, i and the orbit normal at each sample;
-     eccentricity_vector()  the eccentricity vector at each sample
-  2. window_length()        the averaging length: one orbital period, but
-                            never more than half of the sampled span
-  3. averaging_windows()    the samples in the first and last window
-  4. mean_elements()        average of the elements over each window
-  5. window_centres() and extrapolate_elements()
-                            the two window means are taken at the window
-                            centres, which are less than the full span
-                            apart. The drift between them is extended
-                            linearly to the first and the last sample time,
-                            so that every design is compared over the same
-                            time, whatever its orbital period
-  6. calc_dv()              two-burn manoeuvre from the end orbit back to the
+     eccentricity_vector()  the eccentricity vector at each sample;
+     phase_angles()         the phase of the satellite along its orbit
+  2. tangent_coordinates()  the normal as two angles about its mean
+  3. secular_ends()         a least-squares fit of each element over all
+                            the samples: a constant, a linear drift, K
+                            harmonics of the orbital period and the
+                            half-month term of the Earth
+                            (fit_frequencies() and fit_columns() drop a
+                            term that the samples cannot resolve). The
+                            constant and the drift alone give the elements
+                            at the first and the last sample time; the
+                            periodic terms come back by themselves and need
+                            no burn
+  4. calc_dv()              two-burn manoeuvre from the end orbit back to the
                             start orbit, with the plane change angle taken
                             from the angle between the two orbit normals,
                             plus the cost to turn the line of apsides back
                             (apsidal_rotation_angle())
-  7. best_common_turn()     a turn of the whole constellation about the
+  5. best_common_turn()     a turn of the whole constellation about the
                             lunar pole keeps the Walker pattern and needs
                             no burn. All the end orbits are turned back
                             about the pole by the common angle that gives
                             the lowest delta v before they are compared
                             with the start orbits
-  8. phase_angles() and phase_dv()
-                            the drift of each satellite along its orbit
+  6. phase_dv()             the drift of each satellite along its orbit
                             relative to the other satellites (the Walker
                             slots), and the two burns that remove it
-  9. per_year()             the correction for the run is divided by the
+  7. per_year()             the correction for the run is divided by the
                             time span it was measured over and multiplied
                             by one year, so the objective is a rate in km/s
                             per year that does not depend on the length of
@@ -44,6 +44,10 @@ import numpy as np
 
 # one Julian year in seconds, the time unit of the delta v rate
 YEAR = 365.25 * 86400.0
+
+# default number of harmonics of the orbital period in the fit of the
+# elements (delta_v.harmonics of the settings file, see secular_ends())
+DEFAULT_HARMONICS = 2
 
 
 # computes the osculating (instantaneous two-body) elements from position
@@ -93,152 +97,222 @@ def eccentricity_vector(r, v, mu):
                 (rDotV[..., np.newaxis] * v)) / mu
 
 
-# selects the samples used to compute the mean elements at the start and
-# at the end of the simulation.
-# times (N,) are the sample times in seconds and period is one orbital
-# period in seconds. Returns two boolean masks:
-#   first_mask  samples with t - t0 < period   (the first orbital period)
-#   last_mask   samples with t_end - t < period (the last orbital period)
-# Each mask holds at least one sample, even if the period is shorter than
-# the sample interval
-def averaging_windows(times, period):
+# period (s) of the main long-period term that the Earth gives to a lunar
+# orbit: half a sidereal month (27.321661 days / 2 = 13.66 days). The
+# Earth turns about the Moon once in a sidereal month, and its tide on the
+# orbit has two maxima in each turn
+HALF_SIDEREAL_MONTH = 27.321661 * 86400.0 / 2.0
+
+# a column of the fit whose part that the earlier columns cannot give is
+# less than this fraction of sqrt(T) is not used (see fit_columns). sqrt(T)
+# is the length of the constant column for T samples; a cos or sin column
+# that the samples resolve has a length of about sqrt(T / 2)
+COLUMN_TOLERANCE = 1e-3
+
+# a periodic term is not used if it makes the variance of the fitted drift
+# more than this many times the variance of a fit of a constant and a
+# drift alone (see fit_columns). 4 lets the fitted drift take at most twice
+# the noise of the plain linear fit
+DRIFT_INFLATION_LIMIT = 4.0
+
+
+# gives the angular frequencies (rad/s) of the periodic terms of the fit
+# that the samples can resolve.
+#   times      (T,) sample times in seconds
+#   period     the orbital period (s) of the satellite
+#   harmonics  K, the number of harmonics of the orbital period
+# The candidates are, in this order, 2 pi / HALF_SIDEREAL_MONTH (the
+# long-period term of the Earth) and k 2 pi / period for k = 1..K (the
+# short-period oscillation within each orbit). A term is used only if
+#   - its period is more than two sample steps (below the Nyquist
+#     frequency of the samples), and
+#   - its period is not longer than the span t_end - t0. A slower term
+#     looks almost like the linear drift over the run, so the fit could
+#     not keep the two apart: the term would take a part of the real drift.
+# A NaN or a period that is not positive gives no orbital terms
+def fit_frequencies(times, period, harmonics):
+    times = np.asarray(times, dtype=float)
+    span = float(np.max(times) - np.min(times))
+    steps = np.diff(np.sort(times))
+    steps = steps[steps > 0.0]
+    if steps.size == 0:
+        return []
+    step = float(np.min(steps))
+
+    # (frequency, period) of each candidate. The test uses the period, so
+    # that a harmonic at exactly two steps (for example period / 11 =
+    # 1800 s) is not kept by a rounding error of its frequency
+    candidates = [(2.0 * np.pi / HALF_SIDEREAL_MONTH, HALF_SIDEREAL_MONTH)]
+    period = float(period)
+    if np.isfinite(period) and period > 0.0:
+        candidates += [(k * 2.0 * np.pi / period, period / k)
+                       for k in range(1, int(harmonics) + 1)]
+
+    return [w for w, termPeriod in candidates
+            if 2.0 * step < termPeriod <= span]
+
+
+# gives the factor by which the periodic columns of the design matrix
+# (T, m) make the variance of the fitted drift (the coefficient of column 1,
+# tau) larger than in a fit of columns 0 and 1 (the constant and tau)
+# alone. The variance of a coefficient is proportional to the diagonal
+# element of (A^T A)^-1, which is the squared length of a row of R^-1 for
+# A = Q R. A periodic term whose period is close to the span, or close to
+# the period of another term, looks partly like the drift over the run, so
+# the fit cannot keep the two apart well and the factor becomes large
+def drift_inflation(design):
+    design = np.asarray(design, dtype=float)
+    r = np.linalg.qr(design, mode="r")
+    rowOfInverse = np.linalg.solve(r.T, np.eye(r.shape[0])[1])
+    tau = design[:, 1]
+    centred = tau - np.mean(tau)
+    return float(np.sum(rowOfInverse**2) * np.dot(centred, centred))
+
+
+# gives the design matrix (T, m) of the least-squares fit of the elements
+# of one satellite:
+#   column 0      1
+#   column 1      tau = (t - t_mid) / (span / 2), from -1 at the first
+#                 to +1 at the last sample (t_mid is the middle of the
+#                 span)
+#   the others    cos(w t) and sin(w t) for each frequency w of
+#                 fit_frequencies()
+# times, period and harmonics are those of fit_frequencies().
+# The periodic terms are added one at a time in the order of
+# fit_frequencies(): the half-month term of the Earth first, then the
+# harmonics of the orbital period from k = 1. A column is not used if
+#   - the earlier columns give it almost completely (its part orthogonal to
+#     them is less than COLUMN_TOLERANCE sqrt(T) for T samples), so the
+#     matrix always has full rank. This removes for example a second term
+#     at the same frequency, or a sin column at the Nyquist frequency, which
+#     is 0 at every sample except for rounding, or
+#   - the matrix already has as many columns as there are samples (a short
+#     run with many harmonics), or
+#   - its term makes drift_inflation() more than DRIFT_INFLATION_LIMIT.
+#     For a 14-day run, the half-month term alone gives about 2.3. An orbit
+#     with a period of more than about 7 days (a above about 36,000 km)
+#     has its first harmonic so close to the half month that the two
+#     together give 4 to 60; the first harmonic is then not used (the
+#     second one is).
+# The constant and the linear term are always used, except with one sample
+# time (span 0), where the matrix is the constant only
+def fit_columns(times, period, harmonics):
     times = np.asarray(times, dtype=float)
     if times.ndim != 1 or times.size == 0:
         raise ValueError("times must be a non-empty one-dimensional array")
+    t0, tEnd = float(np.min(times)), float(np.max(times))
+    span = tEnd - t0
+    if not span > 0.0:
+        return np.ones((times.size, 1))
 
-    t0 = np.min(times)
-    tEnd = np.max(times)
+    tau = (times - 0.5 * (t0 + tEnd)) / (0.5 * span)
+    columns = [np.ones_like(times), tau]
+    for w in fit_frequencies(times, period, harmonics):
+        trial = list(columns)
+        for column in (np.cos(w * times), np.sin(w * times)):
+            # there cannot be more columns than samples (a short run with
+            # many harmonics)
+            if len(trial) >= times.size:
+                break
+            # the part of the column that the columns before it cannot
+            # give is |R_kk| of the QR decomposition
+            r = np.linalg.qr(np.stack(trial + [column], axis=-1), mode="r")
+            if abs(r[-1, -1]) > COLUMN_TOLERANCE * np.sqrt(times.size):
+                trial.append(column)
+        if (len(trial) > len(columns) and drift_inflation(
+                np.stack(trial, axis=-1)) <= DRIFT_INFLATION_LIMIT):
+            columns = trial
+    return np.stack(columns, axis=-1)
 
-    # a NaN period gives False for every comparison, so the fallback below
-    # then uses only the first and the last sample
-    with np.errstate(invalid="ignore"):
-        firstMask = (times - t0) < period
-        lastMask = (tEnd - times) < period
 
-    if not np.any(firstMask):
-        firstMask[np.argmin(times)] = True
-    if not np.any(lastMask):
-        lastMask[np.argmax(times)] = True
-
-    return firstMask, lastMask
-
-
-# gives the length in seconds of the averaging windows for one satellite.
-# times (N,) are the sample times in seconds and period is its orbital
-# period in seconds.
-# The length is one orbital period, so that the average removes the
-# short-period oscillation, but it is never more than max_fraction of the
-# sampled span (t_end - t0). With max_fraction = 0.5 the first and the last
-# window can never share a sample: without this limit, an orbit whose
-# period is longer than half the run (a > about 35,700 km for 14 days) has
-# overlapping windows, and an orbit whose period is longer than the run has
-# two identical windows and a delta v of exactly 0.
-# For such a long period the windows are shorter than one orbit, so part of
-# the short-period oscillation stays in the mean elements; this cannot be
-# avoided without a longer simulation.
-# A NaN period gives NaN, which averaging_windows() turns into single
-# samples
-def window_length(times, period, max_fraction=0.5):
+# fits the model
+#   x(t) = c0 + c1 tau + sum over the frequencies w of
+#          [a_w cos(w t) + b_w sin(w t)]
+# by least squares to each series of an element over all the samples, and
+# gives the secular part c0 + c1 tau at the first and the last sample
+# time.
+#   times      (T,) sample times in seconds
+#   series     (T,) or (T, M): M series, for example a, the components of
+#              the eccentricity vector and the phase of one satellite
+#   period     the orbital period (s) of the satellite
+#   harmonics  K, the number of harmonics of the orbital period
+# Returns (start, end), each with the shape of one row of series:
+# start = c0 - c1 at tau = -1 and end = c0 + c1 at tau = +1.
+# The periodic terms are bounded: they come back by themselves and need no
+# station keeping, so they are not in start and end. Only the secular
+# drift c1 is corrected. The fit uses all the samples, so it does not
+# extend the drift outside the sampled span and does not double the
+# rest of the oscillation, which the means over a start and an end window
+# did. See fit_columns() for the terms that are not used.
+# A NaN sample gives NaN for its series only. One sample gives start = end
+# = that sample
+def secular_ends(times, series, period, harmonics):
     times = np.asarray(times, dtype=float)
-    span = float(np.max(times) - np.min(times))
-    return np.minimum(float(period), max_fraction * span)
+    series = np.asarray(series, dtype=float)
+    design = fit_columns(times, period, harmonics)
+
+    # least squares with the QR decomposition: design = Q R and
+    # R c = Q^T x. The matrix has full rank (fit_columns), and a NaN in a
+    # series stays in the coefficients of that series only
+    q, r = np.linalg.qr(design)
+    flat = series.reshape(times.size, -1)
+    coefficients = np.linalg.solve(r, q.T @ flat)
+
+    constant = coefficients[0]
+    slope = coefficients[1] if design.shape[1] > 1 else np.zeros_like(
+        constant)
+    shape = series.shape[1:]
+    return ((constant - slope).reshape(shape),
+            (constant + slope).reshape(shape))
 
 
-# gives the centre times (c0, c1) of the first and the last averaging
-# window, as the mean of the sample times in each mask. The mean elements
-# of a window belong to this time: for a drift that is linear in time, the
-# average over the samples equals the value at the mean sample time
-def window_centres(times, first_mask, last_mask):
-    times = np.asarray(times, dtype=float)
-    return float(np.mean(times[first_mask])), float(np.mean(times[last_mask]))
+# gives two unit vectors (3,) p and q that are perpendicular to the unit
+# vector centre and to each other: the axes of tangent_coordinates()
+def tangent_basis(centre):
+    centre = np.asarray(centre, dtype=float)
+    # the axis of the frame that is most nearly perpendicular to centre
+    axis = np.zeros(3)
+    axis[int(np.argmin(np.abs(centre)))] = 1.0
+    p = np.cross(axis, centre)
+    p = p / np.linalg.norm(p)
+    return p, np.cross(centre, p)
 
 
-# extends the drift between two sets of mean elements linearly in time.
-# start and end are tuples (a, e, i, h_unit) of mean elements at the window
-# centres c0 and c1 (seconds); t is the time (seconds) at which the elements
-# are wanted, usually the first or the last sample time. Returns (a, e, i,
-# h_unit) at time t:
-#   a, e, i  x(t) = x0 + (x1 - x0) * (t - c0) / (c1 - c0)
-#            e cannot be negative, so a drift through 0 stops at 0
-#   h_unit   the normal turns in the plane of the two normals, at a
-#            constant rate, by the angle plane_change_angle(h0, h1) for each
-#            (c1 - c0) of time
-# a, e and i can be scalars or arrays over satellites; h_unit is then (3,)
-# or (..., 3). If c1 <= c0 (one sample only) there is no drift to extend
-# and the start elements are returned
-def extrapolate_elements(start, end, c0, c1, t):
-    a0, e0, i0, h0 = [np.asarray(x, dtype=float) for x in start]
-    a1, e1, i1, h1 = [np.asarray(x, dtype=float) for x in end]
-
-    baseline = float(c1) - float(c0)
-    if not baseline > 0.0:
-        return a0, e0, i0, h0
-    s = (float(t) - float(c0)) / baseline
-
-    a = a0 + s * (a1 - a0)
-    e = np.maximum(e0 + s * (e1 - e0), 0.0)
-    i = i0 + s * (i1 - i0)
-
-    h = turn_direction(h0, h1, s)
-
-    return a, e, i, h
-
-
-# turns the direction of the vector d0 towards the direction of d1 (both
-# (..., 3), not necessarily unit vectors) at a constant rate: the result is
-# the unit vector at s times the angle between them, in the plane of the
-# two vectors. s = 0 gives d0 / |d0|, s = 1 gives d1 / |d1|, and other
-# values of s extend the turn. extrapolate_elements() uses it for the orbit
-# normal and correction_dv() for the direction of the eccentricity
-# vector. Two parallel vectors give d0 / |d0|. A zero vector has no
-# direction and gives NaN
-def turn_direction(d0, d1, s):
-    d0 = np.asarray(d0, dtype=float)
-    d1 = np.asarray(d1, dtype=float)
-
-    # unit vectors, and the unit vector w in the plane of the two vectors
-    # that is perpendicular to u0 and points towards u1
+# maps unit vectors (N, 3) onto the plane that touches the unit sphere at
+# the unit vector centre (3,), with the azimuthal equidistant projection:
+# the point is in the direction of the vector as seen from centre, at a
+# distance equal to the angle (rad) between the vector and centre.
+# Returns (N, 2), the coordinates along the axes of tangent_basis(centre).
+# A vector that turns at a constant rate on a great circle through centre
+# gives coordinates that change linearly in time. Thus the least-squares
+# fit of the orbit normal (secular_ends()) gives the exact angle for a
+# plane that turns at a constant rate, which a fit of the three components
+# of the normal does not (the chord of an arc is shorter than the arc)
+def tangent_coordinates(unit, centre):
+    unit = np.asarray(unit, dtype=float)
+    centre = np.asarray(centre, dtype=float)
+    p, q = tangent_basis(centre)
+    x, y = unit @ p, unit @ q
+    sinAngle = np.hypot(x, y)
+    angle = np.arctan2(sinAngle, unit @ centre)
     with np.errstate(divide="ignore", invalid="ignore"):
-        u0 = d0 / np.linalg.norm(d0, axis=-1, keepdims=True)
-        u1 = d1 / np.linalg.norm(d1, axis=-1, keepdims=True)
-        angle = np.asarray(plane_change_angle(u0, u1))
-        cosAngle = np.sum(u0 * u1, axis=-1, keepdims=True)
-        w = u1 - cosAngle * u0
-        w = w / np.linalg.norm(w, axis=-1, keepdims=True)
-
-        turn = (s * angle)[..., np.newaxis]
-        u = np.cos(turn) * u0 + np.sin(turn) * w
-    # two parallel vectors give w = 0 / 0; the direction then does not move
-    return np.where((angle[..., np.newaxis] > 0.0) & np.isfinite(w), u, u0)
+        scale = np.where(sinAngle > 0.0, angle / sinAngle, 1.0)
+    return np.stack([x * scale, y * scale], axis=-1)
 
 
-# averages the elements over the samples on axis 0.
-# The osculating elements are not constant within one orbit: the lunar
-# gravity field, the Earth and the Sun make a, e and i oscillate around
-# their mean values at the orbital period (and at harmonics of it). If the
-# delta-v is computed from the osculating elements at two single instants,
-# a large part of the result is this short-period oscillation, which changes
-# with the position of the satellite in its orbit at those two instants and
-# does not need any manoeuvre. The average over one full orbital period
-# removes most of the short-period terms and leaves the slow (secular and
-# long-period) drift, which is what station keeping must correct.
-# a, e and i can be (N,) or (N, S) for S satellites; h_unit is then
-# (N, 3) or (N, S, 3). The mean normal is normalised to unit length again
-def mean_elements(a, e, i, h_unit):
-    a = np.asarray(a, dtype=float)
-    e = np.asarray(e, dtype=float)
-    i = np.asarray(i, dtype=float)
-    h_unit = np.asarray(h_unit, dtype=float)
-
-    meanA = np.mean(a, axis=0)
-    meanE = np.mean(e, axis=0)
-    meanI = np.mean(i, axis=0)
-
-    meanH = np.mean(h_unit, axis=0)
+# the inverse of tangent_coordinates(): gives the unit vectors (N, 3) for
+# the coordinates (N, 2) in the plane that touches the unit sphere at
+# centre (3,)
+def from_tangent_coordinates(coordinates, centre):
+    coordinates = np.asarray(coordinates, dtype=float)
+    centre = np.asarray(centre, dtype=float)
+    p, q = tangent_basis(centre)
+    angle = np.hypot(coordinates[..., 0], coordinates[..., 1])
     with np.errstate(divide="ignore", invalid="ignore"):
-        meanH = meanH / np.linalg.norm(meanH, axis=-1, keepdims=True)
-
-    return meanA, meanE, meanI, meanH
+        scale = np.where(angle > 0.0, np.sin(angle) / angle, 1.0)
+    side = (coordinates[..., 0:1] * p + coordinates[..., 1:2] * q)
+    return (np.cos(angle)[..., np.newaxis] * centre +
+            scale[..., np.newaxis] * side)
 
 
 # computes the angle in radians between two orbit planes, given their
@@ -646,35 +720,46 @@ def per_year(dv, times):
 # smaller for a longer run; see correction_dv()).
 # NaN (an orbit that is not a closed ellipse) stays NaN
 def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
-                       max_fraction):
+                       harmonics=DEFAULT_HARMONICS):
     return per_year(correction_dv(times, inertial_pos, inertial_vel, periods,
-                                  mu, max_fraction), times)
+                                  mu, harmonics), times)
 
 
 # computes the delta v (km/s) that puts each satellite back on its start
 # orbit at the end of the run: the total correction for the drift from the
 # first to the last sample time, not a rate (see station_keeping_dv()).
 # times (T,) are the sample times in seconds from the start, inertial_pos
-# and inertial_vel are (T, S, 3), and periods (S,) is the initial orbital
-# period of each satellite.
-# The orbital elements are averaged over a window at the start and a window
-# at the end of the run (mean elements), because the osculating elements at
-# a single instant also contain the short-period oscillation within each
-# orbit. Each window is one orbital period long, but not longer than
-# max_fraction of the run (delta_v.window_max_fraction of the settings
-# file), so the two windows never overlap (see window_length).
-# The two window means belong to the window centres, which are only about
-# (run - window) apart. The drift between them is therefore extended
-# linearly to the first and the last sample time, so that the delta v of
-# every design is measured over the whole run. Without this, a long period
-# hid most of the drift (only 17 % of it was seen at a = 50,000 km), and
-# the optimiser was pushed towards high orbits.
-# The eccentricity is averaged as a vector, not only as its length, so the
-# turn of the line of apsides is seen too. The mean e is the length of the
-# mean vector. The length is extended linearly like a, and the direction
-# turns at a constant rate like the normal. For a near-circular orbit the
-# direction of the mean vector is not defined; the apsidal turn is then 0
-# (its cost is about 0 anyway, because it is proportional to e).
+# and inertial_vel are (T, S, 3), periods (S,) is the initial orbital
+# period of each satellite and harmonics is K of secular_ends()
+# (delta_v.harmonics of the settings file).
+# The osculating elements at a single instant also contain the
+# short-period oscillation within each orbit and the long-period terms of
+# the Earth, which come back by themselves and need no burn. So each
+# element of each satellite is fitted over all the samples with a
+# constant, a linear drift, K harmonics of the orbital period and the
+# half-month term of the Earth (secular_ends()). Only the constant and the
+# linear drift give the start and the end elements, at the first and the
+# last sample time, so the drift is measured over the whole run for every
+# design, whatever its period.
+# The fitted series of each satellite are
+#   a                        the semi-major axis
+#   the eccentricity vector  its three components. The fit of the
+#                            components works also for a near-circular
+#                            orbit, where the direction of the vector is
+#                            not defined. The start and the end e are the
+#                            lengths of the fitted vectors. For a turn of
+#                            the line of apsides, the fitted vectors are
+#                            ends of a chord, not of the arc; the
+#                            apsidal cost is then too large by about
+#                            dw^2 / 60 (0.1 % for a turn of 15 deg, 1.8 %
+#                            for 60 deg). The half-month term of a 14-day
+#                            run takes a part of the curve of the arc, so
+#                            the error is then smaller
+#   the orbit normal         two coordinates of tangent_coordinates()
+#                            about the mean normal of the samples, so that
+#                            a plane that turns at a constant rate gives
+#                            the exact angle
+#   the phase                of phase_angles(), already unwrapped
 # The satellites of a design are not independent. A turn of all the
 # orbits together about the lunar pole keeps the Walker pattern and the
 # coverage, so it needs no burn. The end orbit of every satellite (normal
@@ -684,25 +769,29 @@ def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
 # (0 and the mean node change are tried first). The inclination changes,
 # and the node and apsidal changes of each orbit relative to the others,
 # stay in the cost.
-# The phase of each satellite along its orbit (phase_angles()) is averaged
-# over the same windows and extended to the first and the last sample time
-# like the other elements. Its drift is taken relative to the nominal
-# motion of the initial orbit (2 pi span / period) and then relative to the
-# mean drift of the constellation, because a common drift along the orbits
-# keeps the satellites in their slots. The rest is the phase error of the
-# satellite; phase_dv() gives the cost to remove it within the run, and
-# this cost is added to calc_dv(). For a phase error that grows linearly in
-# time, this cost for the run does not grow with the run, so its rate per
-# year is smaller for a longer run.
+# The drift of the phase of each satellite along its orbit is taken
+# relative to the nominal motion of the initial orbit (2 pi span / period)
+# and then relative to the mean drift of the constellation, because a
+# common drift along the orbits keeps the satellites in their slots. The
+# rest is the phase error of the satellite; phase_dv() gives the cost to
+# remove it within the run, and this cost is added to calc_dv(). For a
+# phase error that grows linearly in time, this cost for the run does not
+# grow with the run, so its rate per year is smaller for a longer run.
 # A satellite whose orbit is not a closed ellipse, or whose elements are
 # NaN, is not used for the common turn or the mean phase drift, and its
-# delta v stays NaN. For a design of one satellite the common turn and the
+# delta v stays NaN. The fitted orbit is used for this test, not the
+# samples: an eccentricity that grows fast in the middle of the run (for
+# example from 0.1 to 0.9 in 14 days, by the Earth at a high
+# inclination) can give a fitted end e of 1 or more, although each sample
+# is a closed ellipse. Such a satellite also gets NaN and so the penalty:
+# a linear drift cannot describe its change, and it soon comes close to
+# the Moon. For a design of one satellite the common turn and the
 # mean phase drift are those of the satellite itself: its node drift and
 # its phase drift cost nothing.
 # The helpers are looked up as module globals at each call, so a test can
 # still patch dv.calc_dv
 def correction_dv(times, inertial_pos, inertial_vel, periods, mu,
-                  max_fraction):
+                  harmonics=DEFAULT_HARMONICS):
     times = np.asarray(times, dtype=float)
     nSats = inertial_pos.shape[1]
     startA, startE = np.empty(nSats), np.empty(nSats)
@@ -713,49 +802,32 @@ def correction_dv(times, inertial_pos, inertial_vel, periods, mu,
     span = float(times[-1] - times[0])
 
     for j in range(nSats):
-        a, _, i, hUnit = osculating_elements(inertial_pos[:, j],
+        a, _, _, hUnit = osculating_elements(inertial_pos[:, j],
                                              inertial_vel[:, j], mu)
         eVector = eccentricity_vector(inertial_pos[:, j], inertial_vel[:, j],
                                       mu)
-        window = window_length(times, periods[j], max_fraction)
-        first, last = averaging_windows(times, window)
-
-        # mean elements over each window, with e from the mean vector
-        startVector = np.mean(eVector[first], axis=0)
-        endVector = np.mean(eVector[last], axis=0)
-        e = np.linalg.norm(eVector, axis=-1)
-        startMean = mean_elements(a[first], e[first], i[first], hUnit[first])
-        endMean = mean_elements(a[last], e[last], i[last], hUnit[last])
-        startMean = (startMean[0], np.linalg.norm(startVector), startMean[2],
-                     startMean[3])
-        endMean = (endMean[0], np.linalg.norm(endVector), endMean[2],
-                   endMean[3])
-
-        # mean elements at the first and at the last sample time
-        c0, c1 = window_centres(times, first, last)
-        startA[j], startE[j], _, startNormal[j] = extrapolate_elements(
-            startMean, endMean, c0, c1, times[0])
-        endA[j], endE[j], _, endNormal[j] = extrapolate_elements(
-            startMean, endMean, c0, c1, times[-1])
-
-        # direction of the eccentricity vector at the first and the last
-        # sample time; no direction (a zero vector) gives a zero vector
-        baseline = c1 - c0
-        for target, t in ((startEVector, times[0]), (endEVector, times[-1])):
-            s = (t - c0) / baseline if baseline > 0.0 else 0.0
-            direction = turn_direction(startVector, endVector, s)
-            target[j] = np.where(np.isfinite(direction), direction, 0.0)
-
-        # phase drift from the first to the last sample time, from the two
-        # window means and extended linearly like a, less the nominal motion
-        # of the initial orbit
         phase, meanIncl[j] = phase_angles(times, inertial_pos[:, j],
                                           inertial_vel[:, j], mu, periods[j])
-        if baseline > 0.0:
-            drift = ((np.mean(phase[last]) - np.mean(phase[first])) * span /
-                     baseline)
-        else:
-            drift = 0.0
+
+        # the normal as two coordinates about the mean normal
+        with np.errstate(divide="ignore", invalid="ignore"):
+            centre = np.mean(hUnit, axis=0)
+            centre = centre / np.linalg.norm(centre)
+        coordinates = tangent_coordinates(hUnit, centre)
+
+        series = np.column_stack([a, eVector, coordinates, phase])
+        start, end = secular_ends(times, series, periods[j], harmonics)
+
+        startA[j], endA[j] = start[0], end[0]
+        startEVector[j], endEVector[j] = start[1:4], end[1:4]
+        startE[j] = np.linalg.norm(start[1:4])
+        endE[j] = np.linalg.norm(end[1:4])
+        startNormal[j], endNormal[j] = from_tangent_coordinates(
+            np.stack([start[4:6], end[4:6]]), centre)
+
+        # phase drift from the first to the last sample time, less the
+        # nominal motion of the initial orbit
+        drift = end[6] - start[6]
         period = float(periods[j])
         if np.isfinite(period) and period > 0.0:
             drift -= 2.0 * np.pi * span / period

@@ -64,7 +64,7 @@ def test_default_file_has_the_values_of_the_old_config_py():
     assert s.simulation.min_elevation_deg == 10.0
     assert s.simulation.station_altitude == 0.0
     assert s.moon.flattening == 0.0012
-    assert s.delta_v.window_max_fraction == 0.5
+    assert s.delta_v.harmonics == 2
     assert (s.satellite.mass, s.satellite.srp_area,
             s.satellite.srp_cr) == (250.0, 3.92, 1.8)
     assert (s.integrator.position_tolerance, s.integrator.min_step,
@@ -160,7 +160,9 @@ def test_missing_key_is_an_error(tmp_path):
     (("simulation", "min_elevation_deg"), 95.0),
     (("integrator", "min_step"), 1000.0),            # more than max_step
     (("gravity", "order"), 12),                      # more than degree
-    (("delta_v", "window_max_fraction"), 0.6),       # windows would overlap
+    (("delta_v", "harmonics"), -1),
+    (("delta_v", "harmonics"), 21),                 # most probably a mistake
+    (("delta_v", "harmonics"), 1.5),
     (("optimiser", "bounds", "a"), [50000.0, 5000.0]),
     (("optimiser", "bounds", "e"), [0.0, 1.0]),
     (("optimiser", "bounds", "s"), [0, 10]),
@@ -354,7 +356,7 @@ def test_dumped_file_has_the_version_and_the_source(tmp_path):
     text = open(path, encoding="utf-8").read()
     assert "# source: %s\n" % original.source in text
     data = yaml.safe_load(text)
-    assert data["schema_version"] == config.SCHEMA_VERSION == 4
+    assert data["schema_version"] == config.SCHEMA_VERSION == 5
     assert "source" not in data
     # the sections are in the order of config.yaml, and each range is on
     # one line
@@ -374,13 +376,15 @@ def test_dump_replaces_an_old_file(tmp_path):
 
 def test_schema_version_is_checked(tmp_path):
     data = copy.deepcopy(default_data())
-    data["schema_version"] = 4
+    data["schema_version"] = 5
     assert config.read_settings(write(tmp_path, data)).moon.flattening == (
         0.0012)
     # version 3 has the delta v per year without the common node turn and
-    # the phase drift: a run of it must not resume with the new delta v.
-    # A version from a later program is not read either
-    for version in (3, 5):
+    # the phase drift, and version 4 has the delta v from the window means,
+    # not from the fit over all the samples: a run of them must not resume
+    # with the new delta v. A version from a later program is not read
+    # either
+    for version in (3, 4, 6):
         data["schema_version"] = version
         with pytest.raises(ValueError,
                            match="schema_version %d" % version) as error:
@@ -458,6 +462,18 @@ def test_delta_v_limit_must_be_positive(tmp_path, section):
     with pytest.raises(ValidationError, match="max_dv_per_year"):
         config.read_settings(changed(tmp_path, (section, "max_dv_per_year"),
                                      0.0))
+
+
+def test_window_max_fraction_names_the_new_key(tmp_path):
+    # a file with the key of version 4: pydantic refuses it with a message
+    # that names the new key
+    data = copy.deepcopy(default_data())
+    data["delta_v"]["window_max_fraction"] = 0.5
+    with pytest.raises(ValidationError) as error:
+        config.read_settings(write(tmp_path, data))
+    text = str(error.value)
+    assert "delta_v.window_max_fraction is no longer a setting" in text
+    assert "delta_v.harmonics" in text
 
 
 def test_config_yaml_gives_the_derivation_of_the_delta_v_limits():

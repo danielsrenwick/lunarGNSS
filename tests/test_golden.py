@@ -14,8 +14,9 @@ batch with that setting). The "analysis" values and every other row of
 "evaluate" were compared with the file from before these changes and are
 the same bit for bit.
 It was also made again ON PURPOSE for each change of the delta v model
-(dv.py): the turn of the line of apsides, the rate per year, and the common
-turn about the pole with the phase drift. Each time only the delta v
+(dv.py): the turn of the line of apsides, the rate per year, the common
+turn about the pole with the phase drift, and the least-squares fit over
+all the samples in place of the window means. Each time only the delta v
 objective (F column 2) and the delta v constraint changed; the GDoP, HDoP
 and T values and the other constraints are the same bit for bit.
 

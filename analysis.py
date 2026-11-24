@@ -119,12 +119,12 @@ def designEvaluation(config, stepSize, points):
     if states.failed:
         return evaluation.propagation_failed(states, constellations.t)
 
-    # the semi-major axis of each initial orbit, for the averaging period
-    # of the delta v
+    # the semi-major axis of each initial orbit, for the orbital period in
+    # the fit of the delta v
     initialA = np.array([track.initial_sma for track in built.tracks],
                         dtype=float)
     measurements = simulation.measure(
         states, initialA, times, Moon, Moon.mu, constellations.t,
         min_elevation=radians(run.min_elevation_deg), penalty=penalty,
-        max_fraction=settings.delta_v.window_max_fraction)
+        harmonics=settings.delta_v.harmonics)
     return evaluation.measured(measurements, states)
