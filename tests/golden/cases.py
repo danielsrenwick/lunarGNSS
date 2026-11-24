@@ -127,8 +127,11 @@ def turning_body_frame(world):
 
 
 def raan_drift(world, rate=2.0e-7):
-    """The RAAN of every satellite drifts at `rate` rad/s, so the delta v is
-    not zero."""
+    """The RAAN of every satellite drifts at `rate` rad/s. Before schema
+    version 4 this gave a delta v that was not zero. All the planes now turn
+    together about the pole, which costs nothing (dv.best_common_turn),
+    so the delta v of the "normal" case is about 0. The hook is kept
+    because the positions, and so the DOP values, must stay the same."""
     def hook(propagator, date):
         orbit, dt = _kepler(propagator, date)
         orbit.raan = orbit.raan + rate * dt

@@ -13,6 +13,11 @@ constraints.max_coverage_gap was added ("evaluate_coverage_gap" holds the
 batch with that setting). The "analysis" values and every other row of
 "evaluate" were compared with the file from before these changes and are
 the same bit for bit.
+It was also made again ON PURPOSE for each change of the delta v model
+(dv.py): the turn of the line of apsides, the rate per year, and the common
+turn about the pole with the phase drift. Each time only the delta v
+objective (F column 2) and the delta v constraint changed; the GDoP, HDoP
+and T values and the other constraints are the same bit for bit.
 
 The simulation uses the fake Orekit (tests/fakes/fake_orekit.py), so these
 tests check the numpy pipeline and the failure paths, not the Java wiring.

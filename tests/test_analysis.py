@@ -184,20 +184,29 @@ def test_dv_is_zero_for_unperturbed_two_body_orbits(world, monkeypatch):
     assert result[2] == pytest.approx(0.0, abs=1e-9)
 
 
-def linear_raan_drift_hook(world, total_shift, span):
+def linear_raan_drift_hook(world, total_shift, span, plane_factor=None):
     """Fake propagation whose RAAN drifts at a constant rate.
 
-    The RAAN changes by total_shift (rad) over span seconds. The other
-    elements stay at their initial values (two-body motion).
+    The RAAN changes by total_shift (rad) over span seconds, times
+    plane_factor(initial RAAN) if it is given. The other elements stay at
+    their initial values (two-body motion).
     """
     def hook(propagator, date):
         state = propagator.getInitialState()
         dt = date.durationFrom(state.getDate())
         orbit = state.getOrbit().shiftedBy(dt)
-        orbit.raan = orbit.raan + total_shift * dt / span
+        factor = 1.0 if plane_factor is None else plane_factor(orbit.raan)
+        orbit.raan = orbit.raan + factor * total_shift * dt / span
         return SpacecraftState(orbit)
 
     world.propagate_hook = hook
+
+
+def opposite_planes(raan):
+    """For 3 planes (RAAN 0, 120 and 240 deg): 0, +1 and -1. The planes
+    at 120 and 240 deg drift in opposite directions, so the common turn
+    about the pole is 0 and every drift is relative to the others."""
+    return float(round(math.sin(raan) / math.sin(2 * math.pi / 3)))
 
 
 def expected_raan_drift_dv(mu, a, inc, shift):
@@ -209,23 +218,46 @@ def expected_raan_drift_dv(mu, a, inc, shift):
     return 2.0 * v * math.sin(angle / 2.0) / 1000.0
 
 
+def expected_raan_phase_dv(a, inc, shift, span):
+    """Delta v (km/s) to remove the phase error shift cos(inc) that a RAAN
+    change of shift gives along the orbit (dv.phase_dv)."""
+    return (2.0 / 3.0) * a * abs(shift * math.cos(inc)) / span / 1000.0
+
+
 def test_dv_sees_a_raan_change(world, monkeypatch):
-    """A pure RAAN drift costs delta v (the old |i2 - i1| model gave 0)."""
+    """A RAAN drift of one plane relative to the others costs delta v (the
+    old |i2 - i1| model gave 0). Planes 2 and 3 of 3 drift in opposite
+    directions; plane 1 does not drift."""
     monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
     shift = math.radians(1.0)
     # the last sample is one step before DURATION
     span = config.settings.simulation.duration - STEP
-    linear_raan_drift_hook(world, shift, span)
+    linear_raan_drift_hook(world, shift, span, opposite_planes)
     design = [6000.0, 0.0, 55.0, 0.0, 3, 3, 0.0]
     result = analysis.constellationAnalysis(design, STEP, POINTS)
 
     mu = world.instances("KeplerianOrbit")[0].mu
-    expected = expected_raan_drift_dv(mu, 6000.0e3, math.radians(55.0), shift)
+    inc = math.radians(55.0)
+    # 6 of the 9 satellites pay the plane change and the phase error
+    expected = (6.0 / 9.0) * (
+        expected_raan_drift_dv(mu, 6000.0e3, inc, shift) +
+        expected_raan_phase_dv(6000.0e3, inc, shift, span))
     # the whole drift from the first to the last sample is seen, although
     # the averaging windows (one period, about 11.6 h) are centred inside
     # the run. The objective is this correction as a rate per year
     assert result[2] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
-    assert result[2] > 0.01 * dv.YEAR / span
+    assert result[2] > 0.005 * dv.YEAR / span
+
+
+def test_dv_of_a_common_raan_change_is_zero(world, monkeypatch):
+    """All the planes drift together about the pole: the Walker pattern
+    stays the same, so no delta v is needed."""
+    monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
+    span = config.settings.simulation.duration - STEP
+    linear_raan_drift_hook(world, math.radians(1.0), span)
+    design = [6000.0, 0.0, 55.0, 0.0, 3, 3, 0.0]
+    result = analysis.constellationAnalysis(design, STEP, POINTS)
+    assert result[2] == pytest.approx(0.0, abs=1e-9)
 
 
 def test_dv_not_zero_when_period_longer_than_run(world):
@@ -234,14 +266,16 @@ def test_dv_not_zero_when_period_longer_than_run(world):
     period of DESIGN (a = 12000 km) is about 33 hours."""
     shift = math.radians(0.2)
     span = config.settings.simulation.duration - STEP
-    linear_raan_drift_hook(world, shift, span)
+    linear_raan_drift_hook(world, shift, span, opposite_planes)
     design = [12000.0, 0.0, 55.0, 0.0, 3, 3, 0.0]
     result = analysis.constellationAnalysis(design, STEP, POINTS)
 
     mu = world.instances("KeplerianOrbit")[0].mu
     assert 2 * math.pi * math.sqrt((12000.0e3)**3 / mu) > config.settings.simulation.duration
-    expected = expected_raan_drift_dv(mu, 12000.0e3, math.radians(55.0),
-                                      shift)
+    inc = math.radians(55.0)
+    expected = (6.0 / 9.0) * (
+        expected_raan_drift_dv(mu, 12000.0e3, inc, shift) +
+        expected_raan_phase_dv(12000.0e3, inc, shift, span))
     assert result[2] > 0.0
     assert result[2] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
 
@@ -274,7 +308,12 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
     """R-phys-1 / R-tests-1: a constant RAAN drift gives the same plane
     change for every a in the optimiser bounds (5000 to 50000 km), over the
     full 14 day run. Before, the drift was measured over (run - period)
-    only, so 50000 km (period 11.6 days) kept only 17 % of it."""
+    only, so 50000 km (period 11.6 days) kept only 17 % of it.
+    One satellite of three drifts. To turn all three about the pole would
+    cost the other two the turn, so the cheapest common turn is 0 and the
+    drifting satellite pays the plane change. The phase error along the
+    orbits is shift cos(inc) for it; 2/3 of this is relative to the mean,
+    and the two others have 1/3 each."""
     mu = 4.9028e12
     a = a_km * 1e3
     inc = math.radians(45.0)
@@ -283,17 +322,23 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
     # 1 deg of RAAN over the span from the first to the last sample
     shift = math.radians(1.0)
     raan = shift * times / span
-    pos, vel = circular_states(times, a, inc, raan, mu)
+    states = [circular_states(times, a, inc, node, mu)
+              for node in (raan, 2 * math.pi / 3, 4 * math.pi / 3)]
+    pos = np.stack([p for p, _ in states], 1)
+    vel = np.stack([v for _, v in states], 1)
     period = 2 * math.pi * math.sqrt(a**3 / mu)
+    periods = np.array([period] * 3)
 
     result = dv.correction_dv(
-        times, pos[:, None], vel[:, None], np.array([period]), mu,
+        times, pos, vel, periods, mu,
         config.settings.delta_v.window_max_fraction)
-    expected = expected_raan_drift_dv(mu, a, inc, shift)
-    assert result[0] == pytest.approx(expected, rel=1e-4)
+    expected = (expected_raan_drift_dv(mu, a, inc, shift) +
+                expected_raan_phase_dv(a, inc, shift * 2 / 3, span))
+    others = expected_raan_phase_dv(a, inc, shift / 3, span)
+    assert result == pytest.approx([expected, others, others], rel=1e-4)
     # the objective is the same correction as a rate per year
     rate = dv.station_keeping_dv(
-        times, pos[:, None], vel[:, None], np.array([period]), mu,
+        times, pos, vel, periods, mu,
         config.settings.delta_v.window_max_fraction)
     assert rate[0] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
 

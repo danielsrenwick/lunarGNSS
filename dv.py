@@ -24,7 +24,17 @@ The steps are:
                             from the angle between the two orbit normals,
                             plus the cost to turn the line of apsides back
                             (apsidal_rotation_angle())
-  7. per_year()             the correction for the run is divided by the
+  7. best_common_turn()     a turn of the whole constellation about the
+                            lunar pole keeps the Walker pattern and needs
+                            no burn. All the end orbits are turned back
+                            about the pole by the common angle that gives
+                            the lowest delta v before they are compared
+                            with the start orbits
+  8. phase_angles() and phase_dv()
+                            the drift of each satellite along its orbit
+                            relative to the other satellites (the Walker
+                            slots), and the two burns that remove it
+  9. per_year()             the correction for the run is divided by the
                             time span it was measured over and multiplied
                             by one year, so the objective is a rate in km/s
                             per year that does not depend on the length of
@@ -385,13 +395,237 @@ def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu,
     return dv / 1000
 
 
+# gives the right ascension of the ascending node (rad, -pi to pi) of the
+# orbit planes with the normals (..., 3), measured about the z axis of the
+# frame. In the Moon inertial frame of Orekit (getInertiallyOrientedFrame)
+# the z axis is the lunar pole, the same axis as the z axis of the Moon
+# body frame. For a normal n = (sin W sin i, -cos W sin i, cos i), the
+# node W is arctan2(n_x, -n_y). An equatorial plane has no node; the value
+# is then 0 or pi
+def node_angle(normal):
+    normal = np.asarray(normal, dtype=float)
+    return np.arctan2(normal[..., 0], -normal[..., 1])
+
+
+# turns the vectors (..., 3) about the z axis of the frame by the angle
+# (rad, positive counter-clockwise seen from +z). The z components do not
+# change
+def rotate_about_z(vectors, angle):
+    vectors = np.asarray(vectors, dtype=float)
+    c, s = np.cos(angle), np.sin(angle)
+    x, y = vectors[..., 0], vectors[..., 1]
+    return np.stack([c * x - s * y, s * x + c * y, vectors[..., 2]], axis=-1)
+
+
+# gives the mean turn (rad) of the nodes of the orbit planes about the
+# lunar pole (the z axis). best_common_turn() uses it as one candidate for
+# the free turn of the whole design about the pole.
+# The Earth and the lunar J2 turn the nodes of all the planes about the
+# pole. If all the planes turn by the same angle, the Walker pattern stays
+# the same: the planes keep their spacing and the satellites keep their
+# slots, so the coverage does not change and no burn is needed. Only the
+# turn of each plane relative to the others breaks the pattern.
+#   start_normal, end_normal  orbit normals (S, 3) at the first and the last
+#                             sample time
+#   valid                     (S,) boolean; only these satellites are used
+#                             (an orbit that is not a closed ellipse, or a
+#                             NaN, must not move the mean of the others)
+# The angle is the circular mean of the node changes, so a change of
+# +179 deg and one of -179 deg give 180 deg, not 0. Each satellite is
+# weighted by sin(i_start) sin(i_end), the horizontal length of its two
+# normals: a near-equatorial plane has no well-defined node, and its node
+# change must not move the mean. The design is a Walker pattern, so all
+# its satellites have the same weight at the start.
+# No valid satellite (or only equatorial ones) gives 0. One valid
+# satellite gives its own node change
+def common_node_rotation(start_normal, end_normal, valid):
+    start_normal = np.asarray(start_normal, dtype=float)
+    end_normal = np.asarray(end_normal, dtype=float)
+    valid = np.asarray(valid, dtype=bool)
+
+    change = node_angle(end_normal[valid]) - node_angle(start_normal[valid])
+    weight = (np.hypot(start_normal[valid, 0], start_normal[valid, 1]) *
+              np.hypot(end_normal[valid, 0], end_normal[valid, 1]))
+    sinSum = float(np.sum(weight * np.sin(change)))
+    cosSum = float(np.sum(weight * np.cos(change)))
+    if sinSum == 0.0 and cosSum == 0.0:
+        return 0.0
+    return float(np.arctan2(sinSum, cosSum))
+
+
+# computes the phase of one satellite along its orbit at each sample: the
+# quantity whose drift relative to the other satellites moves it out of
+# its Walker slot.
+#   times (N,)      sample times in seconds
+#   r, v (N, 3)     position (m) and velocity (m/s)
+#   mu              gravitational parameter (m^3/s^2)
+#   period          the orbital period of the initial orbit (s)
+# Returns (phase (N,) in rad, mean inclination in rad).
+# The phase is
+#   phase = L - (1 - cos(i_mean)) (W - W_first)
+# with the mean longitude L = W + w + M (node W, argument of periapsis w
+# and mean anomaly M) and the mean inclination i_mean of the samples. A
+# change of the phase is then
+#   d(phase) = d(w + M) + cos(i_mean) dW
+# d(w + M) is the move along the orbit from the node. A turn of the node by
+# dW also moves the satellite along the orbit, by dW cos(i): the turn
+# about the pole has this component along the orbit normal. The rest of
+# the turn (dW sin(i)) is the plane change. The single plane-change burn
+# of calc_dv() keeps the position of the satellite, so after it the
+# satellite is dW cos(i) ahead in the start plane. At i = 0 the phase is
+# the mean longitude, and at i = 90 deg it is w + M; it is defined also
+# where the node is not (i = 0).
+# M comes from the true anomaly through Kepler's equation, so the phase
+# grows at a constant rate on a Keplerian orbit, also when e > 0. The
+# eccentricity vector gives the true anomaly; for e = 0 the true and the
+# mean anomaly are the same, and the direction of periapsis has no effect.
+# The angles are unwrapped over the samples. To make this safe for any
+# sample step, the nominal motion 2 pi (t - t0) / period is removed before
+# np.unwrap and added again. A period that is NaN or not positive gives no
+# nominal motion; the samples must then be less than half an orbit apart.
+# A sample with e > 1 gives NaN, and np.unwrap carries a NaN to all the
+# later samples
+def phase_angles(times, r, v, mu, period):
+    times = np.asarray(times, dtype=float)
+    r = np.asarray(r, dtype=float)
+    v = np.asarray(v, dtype=float)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        h = np.cross(r, v)
+        hUnit = h / np.linalg.norm(h, axis=-1, keepdims=True)
+        incl = np.arccos(np.clip(hUnit[..., 2], -1.0, 1.0))
+
+        # true argument of latitude u: the angle from the node line to r in
+        # the orbit plane. The node line is a unit vector for every node
+        # value, so u + W is the true longitude also at i = 0
+        node = node_angle(hUnit)
+        nodeLine = np.stack([np.cos(node), np.sin(node),
+                             np.zeros_like(node)], axis=-1)
+        u = np.arctan2(np.sum(r * np.cross(hUnit, nodeLine), axis=-1),
+                       np.sum(r * nodeLine, axis=-1))
+
+        # equation of the centre nu - M from the eccentricity vector:
+        #   e cos(nu) = e_vec . r_unit,  e sin(nu) = (h_unit x e_vec) . r_unit
+        #   E = 2 arctan2(sqrt(1 - e) sin(nu / 2), sqrt(1 + e) cos(nu / 2))
+        #   M = E - e sin(E)
+        eVector = eccentricity_vector(r, v, mu)
+        e = np.linalg.norm(eVector, axis=-1)
+        rUnit = r / np.linalg.norm(r, axis=-1, keepdims=True)
+        nu = np.arctan2(np.sum(np.cross(hUnit, eVector) * rUnit, axis=-1),
+                        np.sum(eVector * rUnit, axis=-1))
+        E = 2.0 * np.arctan2(np.sqrt(1.0 - e) * np.sin(nu / 2.0),
+                             np.sqrt(1.0 + e) * np.cos(nu / 2.0))
+        M = E - e * np.sin(E)
+
+        longitude = node + u - (nu - M)
+
+    period = float(period)
+    if np.isfinite(period) and period > 0.0:
+        nominal = 2.0 * np.pi * (times - times[0]) / period
+    else:
+        nominal = np.zeros_like(times)
+    longitude = np.unwrap(longitude - nominal) + nominal
+    node = np.unwrap(node)
+
+    meanIncl = float(np.mean(incl))
+    phase = longitude - (1.0 - np.cos(meanIncl)) * (node - node[0])
+    return phase, meanIncl
+
+
+# gives the delta v (km/s) that removes a phase error along the orbit with
+# two tangential burns, for a near-circular orbit.
+#   a          semi-major axis (m), scalar or (S,)
+#   phase      phase error to remove (rad), scalar or (S,)
+#   duration   the time (s) over which the error is removed
+# The phase of each satellite relative to the others is what keeps the
+# Walker slots, so a satellite that drifts ahead or behind the others must
+# be moved back. The first burn changes a a little, so that the mean
+# motion n differs by dn = phase / duration and the error closes in the
+# given time. The second burn restores a. With n^2 a^3 = mu:
+#   da / a = -(2 / 3) dn / n
+# and each tangential burn costs (v / 2) |da| / a with v = n a, so the two
+# burns cost
+#   dv = v |da| / a = (2 / 3) a |dn| = (2 / 3) a |phase| / duration
+# A duration that is not positive gives 0 (nothing to remove in no time)
+def phase_dv(a, phase, duration):
+    a = np.asarray(a, dtype=float)
+    phase = np.asarray(phase, dtype=float)
+    duration = float(duration)
+    if not duration > 0.0:
+        return np.zeros(np.broadcast(a, phase).shape)
+    return (2.0 / 3.0) * a * np.abs(phase) / duration / 1000
+
+
+# step (rad) of the coarse search of best_common_turn(): 5 deg
+TURN_GRID_STEP = np.radians(5.0)
+
+
+# finds the turn about the lunar pole that is free for the whole design:
+# the angle (rad) that gives the lowest total delta v of the valid
+# satellites.
+#   cost        a function of the turn angle that gives the delta v (S,) of
+#               each satellite after its end orbit is turned back by this
+#               angle
+#   valid       (S,) boolean; only these satellites are added
+#   candidates  angles that are tried first (for example 0 and the mean
+#               node change of common_node_rotation())
+# A turn of all the satellites together about the pole changes neither the
+# Walker pattern nor the coverage, so every angle is free, and the cheapest
+# one is used. The mean node change alone is not good enough: the Earth
+# also turns the line of apsides of each orbit, and for an eccentric or a
+# near-equatorial orbit this turn is often larger, and in another
+# direction, than the turn of the node. A turn by the mean node change then
+# adds an apsidal cost to every satellite.
+# The search tries the candidates and a grid of TURN_GRID_STEP over the
+# whole circle, then refines the best angle with a golden-section search
+# within one grid step on each side. The result is never worse than a
+# candidate, so with 0 as a candidate the common turn can only lower the
+# delta v. No valid satellite gives 0
+def best_common_turn(cost, valid, candidates=(0.0, )):
+    valid = np.asarray(valid, dtype=bool)
+    if not np.any(valid):
+        return 0.0
+
+    def total(angle):
+        return float(np.sum(np.asarray(cost(angle))[valid]))
+
+    angles = list(candidates) + list(
+        np.arange(-np.pi, np.pi, TURN_GRID_STEP))
+    values = [total(angle) for angle in angles]
+    best = int(np.argmin(values))
+    bestAngle, bestValue = float(angles[best]), values[best]
+
+    # golden-section search in [best - step, best + step]
+    ratio = (np.sqrt(5.0) - 1.0) / 2.0
+    low, high = bestAngle - TURN_GRID_STEP, bestAngle + TURN_GRID_STEP
+    x1 = high - ratio * (high - low)
+    x2 = low + ratio * (high - low)
+    f1, f2 = total(x1), total(x2)
+    for _ in range(60):
+        if f1 <= f2:
+            high, x2, f2 = x2, x1, f1
+            x1 = high - ratio * (high - low)
+            f1 = total(x1)
+        else:
+            low, x1, f1 = x1, x2, f2
+            x2 = low + ratio * (high - low)
+            f2 = total(x2)
+    refined = x1 if f1 <= f2 else x2
+    refinedValue = min(f1, f2)
+    if refinedValue < bestValue:
+        bestAngle = refined
+    # the same orientation as an angle from -pi to pi
+    return float(np.arctan2(np.sin(bestAngle), np.cos(bestAngle)))
+
+
 # converts a delta v for the time span of the run into a rate per year.
 # dv (km/s, scalar or array) is the correction for the drift from the first
 # to the last sample time; times (T,) are the sample times in seconds.
 # Returns dv * YEAR / span in km/s per year, with span = t_end - t0, the
 # time over which the drift is measured. This assumes that the drift
 # continues at the same rate. Then a run of 28 days gives about twice the
-# correction of a run of 14 days, and the same rate.
+# correction of a run of 14 days, and the same rate. The phase cost of
+# correction_dv() is an exception: see there.
 # With one sample only (span 0) nothing can drift, and the correction is
 # returned as it is (0, or NaN for an invalid orbit). A NaN stays NaN
 def per_year(dv, times):
@@ -405,9 +639,11 @@ def per_year(dv, times):
 
 # computes the station-keeping delta v rate of each satellite, in km/s per
 # year: the correction of correction_dv() for the run, converted with
-# per_year(). The arguments are those of correction_dv(). The rate does not
-# depend on simulation.duration, so the limits constraints.max_dv_per_year
-# and results.max_dv_per_year are equally strict for every run length.
+# per_year(). The arguments are those of correction_dv(). For a drift at a
+# constant rate the rate does not depend on simulation.duration, so the
+# limits constraints.max_dv_per_year and results.max_dv_per_year are equally
+# strict for every run length (except for the phase cost, which becomes
+# smaller for a longer run; see correction_dv()).
 # NaN (an orbit that is not a closed ellipse) stays NaN
 def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
                        max_fraction):
@@ -439,6 +675,30 @@ def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
 # turns at a constant rate like the normal. For a near-circular orbit the
 # direction of the mean vector is not defined; the apsidal turn is then 0
 # (its cost is about 0 anyway, because it is proportional to e).
+# The satellites of a design are not independent. A turn of all the
+# orbits together about the lunar pole keeps the Walker pattern and the
+# coverage, so it needs no burn. The end orbit of every satellite (normal
+# and eccentricity vector) is turned back about the pole by a common angle
+# before calc_dv() compares it with the start orbit. Every common angle is
+# free, so best_common_turn() takes the one with the lowest total delta v
+# (0 and the mean node change are tried first). The inclination changes,
+# and the node and apsidal changes of each orbit relative to the others,
+# stay in the cost.
+# The phase of each satellite along its orbit (phase_angles()) is averaged
+# over the same windows and extended to the first and the last sample time
+# like the other elements. Its drift is taken relative to the nominal
+# motion of the initial orbit (2 pi span / period) and then relative to the
+# mean drift of the constellation, because a common drift along the orbits
+# keeps the satellites in their slots. The rest is the phase error of the
+# satellite; phase_dv() gives the cost to remove it within the run, and
+# this cost is added to calc_dv(). For a phase error that grows linearly in
+# time, this cost for the run does not grow with the run, so its rate per
+# year is smaller for a longer run.
+# A satellite whose orbit is not a closed ellipse, or whose elements are
+# NaN, is not used for the common turn or the mean phase drift, and its
+# delta v stays NaN. For a design of one satellite the common turn and the
+# mean phase drift are those of the satellite itself: its node drift and
+# its phase drift cost nothing.
 # The helpers are looked up as module globals at each call, so a test can
 # still patch dv.calc_dv
 def correction_dv(times, inertial_pos, inertial_vel, periods, mu,
@@ -449,6 +709,8 @@ def correction_dv(times, inertial_pos, inertial_vel, periods, mu,
     endA, endE = np.empty(nSats), np.empty(nSats)
     startNormal, endNormal = np.empty((nSats, 3)), np.empty((nSats, 3))
     startEVector, endEVector = np.empty((nSats, 3)), np.empty((nSats, 3))
+    phaseDrift, meanIncl = np.empty(nSats), np.empty(nSats)
+    span = float(times[-1] - times[0])
 
     for j in range(nSats):
         a, _, i, hUnit = osculating_elements(inertial_pos[:, j],
@@ -478,11 +740,52 @@ def correction_dv(times, inertial_pos, inertial_vel, periods, mu,
 
         # direction of the eccentricity vector at the first and the last
         # sample time; no direction (a zero vector) gives a zero vector
+        baseline = c1 - c0
         for target, t in ((startEVector, times[0]), (endEVector, times[-1])):
-            baseline = c1 - c0
             s = (t - c0) / baseline if baseline > 0.0 else 0.0
             direction = turn_direction(startVector, endVector, s)
             target[j] = np.where(np.isfinite(direction), direction, 0.0)
 
-    return calc_dv(startA, startE, startNormal, endA, endE, endNormal, mu,
-                   start_e_vector=startEVector, end_e_vector=endEVector)
+        # phase drift from the first to the last sample time, from the two
+        # window means and extended linearly like a, less the nominal motion
+        # of the initial orbit
+        phase, meanIncl[j] = phase_angles(times, inertial_pos[:, j],
+                                          inertial_vel[:, j], mu, periods[j])
+        if baseline > 0.0:
+            drift = ((np.mean(phase[last]) - np.mean(phase[first])) * span /
+                     baseline)
+        else:
+            drift = 0.0
+        period = float(periods[j])
+        if np.isfinite(period) and period > 0.0:
+            drift -= 2.0 * np.pi * span / period
+        phaseDrift[j] = drift
+
+    # satellites that can be used for the common means
+    with np.errstate(invalid="ignore"):
+        valid = ((startA > 0) & (endA > 0) & (startE >= 0) & (startE < 1) &
+                 (endE >= 0) & (endE < 1) &
+                 np.all(np.isfinite(startNormal), axis=-1) &
+                 np.all(np.isfinite(endNormal), axis=-1) &
+                 np.isfinite(phaseDrift) & np.isfinite(meanIncl))
+
+    # the delta v of each satellite after its end orbit (normal and
+    # eccentricity vector) is turned back about the pole by `turn`. The
+    # turn also moves each satellite along its orbit by turn cos(i) (see
+    # phase_angles()); the rest of the phase drift is compared with the
+    # mean of the constellation
+    def cost(turn):
+        normal = rotate_about_z(endNormal, -turn)
+        eVector = rotate_about_z(endEVector, -turn)
+        drift = phaseDrift - np.cos(meanIncl) * turn
+        if np.any(valid):
+            drift = drift - np.mean(drift[valid])
+        return calc_dv(startA, startE, startNormal, endA, endE, normal, mu,
+                       start_e_vector=startEVector,
+                       end_e_vector=eVector) + phase_dv(
+                           0.5 * (startA + endA), drift, span)
+
+    turn = best_common_turn(
+        cost, valid,
+        candidates=(0.0, common_node_rotation(startNormal, endNormal, valid)))
+    return cost(turn)

@@ -720,30 +720,39 @@ def test_station_keeping_dv_node_drift_turns_the_apsides_by_cos_i():
     # The argument of periapsis is measured from the equator, not from the
     # line where the two planes cross. In the start plane, the periapsis
     # therefore turns by about dRAAN cos(i) (exactly dRAAN for i = 0, where
-    # only RAAN + aop has a meaning), and this turn has a cost
+    # only RAAN + aop has a meaning), and this turn has a cost.
+    # Two more satellites (RAAN 120 and 240 deg) do not drift. To turn all
+    # three about the pole would cost two satellites the turn, so the
+    # cheapest common turn is 0 and the first satellite pays its whole
+    # drift. The node drift also moves it by dRAAN cos(i) along the orbit;
+    # the mean of the three is 1/3 of this, so its phase error is 2/3 of
+    # it, and the other two have 1/3 each (phase_dv)
     a, e, i = 8000e3, 0.3, np.radians(50.0)
     times = np.arange(0.0, 14 * 86400.0, 900.0)
     span = times[-1] - times[0]
     shift = np.radians(2.0)
     raan = shift * times / span
-    pos = np.empty((times.size, 3))
-    vel = np.empty((times.size, 3))
+    pos = np.empty((times.size, 3, 3))
+    vel = np.empty((times.size, 3, 3))
     for k, t in enumerate(times):
-        pos[k], vel[k] = [x[0] for x in kepler_states([t], a, e, i, raan[k],
-                                                      1.0)]
+        for j, node in enumerate((raan[k], 2 * np.pi / 3, 4 * np.pi / 3)):
+            pos[k, j], vel[k, j] = [x[0] for x in kepler_states(
+                [t], a, e, i, node, 1.0)]
     period = 2 * np.pi * np.sqrt(a**3 / MU)
 
-    result = dv.correction_dv(times, pos[:, None], vel[:, None],
-                              np.array([period]), MU, 0.5)
+    result = dv.correction_dv(times, pos, vel, np.array([period] * 3), MU,
+                              0.5)
 
     h0, h1 = normal(i, 0.0), normal(i, shift)
     v0, v1 = e_vector(e, i, 0.0, 1.0), e_vector(e, i, shift, 1.0)
     angle = float(dv.apsidal_rotation_angle(v0, v1, h0, h1))
     assert angle == pytest.approx(shift * np.cos(i), rel=1e-3)
     planeOnly = float(dv.calc_dv(a, e, h0, a, e, h1, MU))
-    assert result[0] == pytest.approx(planeOnly + apsidal_cost(a, e, angle),
-                                      rel=1e-3)
+    phase = (2.0 / 3.0) * a * shift * np.cos(i) / span / 1000
+    assert result[0] == pytest.approx(
+        planeOnly + apsidal_cost(a, e, angle) + phase * 2 / 3, rel=1e-3)
     assert result[0] > 1.3 * planeOnly
+    np.testing.assert_allclose(result[1:], phase / 3, rtol=1e-3)
 
 
 @pytest.mark.filterwarnings("error")
@@ -817,30 +826,31 @@ def test_station_keeping_dv_is_the_correction_per_year(monkeypatch):
     assert np.isnan(result[1])
 
 
-def linear_raan_drift(days, rate, a=6000e3, e=0.0, i=np.radians(55.0),
-                      step=900.0):
-    """States of one satellite whose RAAN drifts at `rate` rad/s, linear
-    in time, sampled every `step` s below `days` days."""
+def linear_inclination_drift(days, rate, a=6000e3, e=0.0,
+                             i=np.radians(55.0), step=900.0):
+    """States of one satellite whose inclination drifts at `rate` rad/s,
+    linear in time, sampled every `step` s below `days` days. (A node
+    drift of one satellite alone is free: see common_node_rotation.)"""
     times = np.arange(0.0, days * 86400.0, step)
     pos = np.empty((times.size, 3))
     vel = np.empty((times.size, 3))
     for k, t in enumerate(times):
-        p, v = kepler_states([t], a, e, i, rate * t, 1.0)
+        p, v = kepler_states([t], a, e, i + rate * t, 0.3, 1.0)
         pos[k], vel[k] = p[0], v[0]
     period = 2 * np.pi * np.sqrt(a**3 / MU)
     return times, pos[:, None], vel[:, None], np.array([period])
 
 
 def test_same_linear_drift_over_14_and_28_days_gives_the_same_rate():
-    # the RAAN drifts by 0.1 deg per day, the same drift in both runs. The
-    # 28-day run needs about twice the correction of the 14-day run, but
-    # the rate per year is the same. The plane change costs
+    # the inclination drifts by 0.1 deg per day, the same drift in both
+    # runs. The 28-day run needs about twice the correction of the 14-day
+    # run, but the rate per year is the same. The plane change costs
     # 2 v sin(angle / 2), which is not exactly linear in the angle, so the
     # two rates agree to about angle^2 / 24 (1e-4 here), not exactly
     rate = np.radians(0.1) / 86400.0
     runs = {}
     for days in (14, 28):
-        args = linear_raan_drift(days, rate)
+        args = linear_inclination_drift(days, rate)
         runs[days] = (dv.correction_dv(*args, MU, 0.5)[0],
                       dv.station_keeping_dv(*args, MU, 0.5)[0], args[0])
     total14, rate14, times14 = runs[14]
@@ -849,13 +859,13 @@ def test_same_linear_drift_over_14_and_28_days_gives_the_same_rate():
         (times28[-1] / times14[-1]), rel=1e-3)
     assert rate28 == pytest.approx(rate14, rel=2e-4)
 
-    # the rate by hand: the plane turns by dRAAN sin(i) for a small RAAN
-    # change, so the cost per year is v x (0.1 deg per day x 365.25 days)
-    # x sin(55 deg) for v = sqrt(mu / a) = 904.2 m/s: 0.472 km/s per year
+    # the rate by hand: the plane turns by the change of i, so the cost per
+    # year is v x (0.1 deg per day x 365.25 days) for v = sqrt(mu / a) =
+    # 904.2 m/s: 0.576 km/s per year
     v = np.sqrt(MU / 6000e3)
-    byHand = v * np.radians(0.1 * 365.25) * np.sin(np.radians(55.0)) / 1000
+    byHand = v * np.radians(0.1 * 365.25) / 1000
     assert rate14 == pytest.approx(byHand, rel=1e-2)
-    assert rate14 == pytest.approx(0.472, rel=1e-2)
+    assert rate14 == pytest.approx(0.576, rel=1e-2)
 
 
 def test_same_linear_semi_major_axis_drift_gives_the_same_rate():
@@ -884,3 +894,383 @@ def test_same_linear_semi_major_axis_drift_gives_the_same_rate():
     # with v = 904.2 m/s and a = 6000 km is 0.055 m/s per year
     byHand = 2.0 * 365.25 * np.sqrt(mu / a0) / (2 * a0) / 1000
     assert rates[0] == pytest.approx(byHand, rel=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# common turn about the pole and phase drift (the Walker slots)
+# ---------------------------------------------------------------------------
+TIMES14 = np.arange(0.0, 14 * 86400.0, 900.0)
+
+
+def walker_circular(times, a, inc, raan0, raan_shift, u0, u_extra,
+                    mu=MU):
+    """Circular orbits of S satellites, (T, S, 3) positions and velocities.
+
+    Satellite j has the RAAN raan0[j] + raan_shift[j] * t / span and the
+    argument of latitude u0[j] + n t + u_extra[j] * t / span. The velocity
+    is the circular velocity in the current plane, so the osculating
+    elements are a, e = 0 and the given plane at each sample; u_extra
+    changes only the phase along the orbit, not a.
+    """
+    times = np.asarray(times, dtype=float)
+    span = times[-1] - times[0]
+    n = np.sqrt(mu / a**3)
+    S = len(raan0)
+    pos = np.empty((times.size, S, 3))
+    vel = np.empty((times.size, S, 3))
+    for j in range(S):
+        raan = raan0[j] + raan_shift[j] * times / span
+        u = u0[j] + n * times + u_extra[j] * times / span
+        node = np.stack([np.cos(raan), np.sin(raan), 0 * raan], -1)
+        side = np.stack([-np.sin(raan) * np.cos(inc),
+                         np.cos(raan) * np.cos(inc),
+                         np.sin(inc) + 0 * raan], -1)
+        pos[:, j] = a * (np.cos(u)[:, None] * node +
+                         np.sin(u)[:, None] * side)
+        vel[:, j] = a * n * (-np.sin(u)[:, None] * node +
+                             np.cos(u)[:, None] * side)
+    periods = np.full(S, 2 * np.pi * np.sqrt(a**3 / mu))
+    return pos, vel, periods
+
+
+def walker_layout(planes, per_plane, f=1):
+    """Initial RAAN and argument of latitude of a Walker pattern."""
+    t = planes * per_plane
+    raan0 = [2 * np.pi * x / planes for x in range(planes)
+             for _ in range(per_plane)]
+    u0 = [2 * np.pi * y / per_plane + 2 * np.pi * f * x / t
+          for x in range(planes) for y in range(per_plane)]
+    return np.array(raan0), np.array(u0)
+
+
+def test_node_angle_and_rotate_about_z():
+    for raan in (0.3, 2.0, -2.5):
+        assert float(dv.node_angle(normal(0.7, raan))) == pytest.approx(raan)
+    turned = dv.rotate_about_z(normal(0.7, 0.3), 0.5)
+    np.testing.assert_allclose(turned, normal(0.7, 0.8), atol=1e-15)
+    np.testing.assert_allclose(
+        dv.rotate_about_z(np.array([[1.0, 0.0, 2.0]]), np.pi / 2),
+        [[0.0, 1.0, 2.0]], atol=1e-15)
+
+
+def test_common_node_rotation_is_a_circular_mean():
+    i = np.radians(60.0)
+    start = np.array([normal(i, 0.0), normal(i, 2.0)])
+    # +179 deg and -179 deg (the same as +181 deg) have the mean 180 deg,
+    # not 0
+    end = np.array([normal(i, np.radians(179.0)),
+                    normal(i, 2.0 + np.radians(181.0))])
+    turn = dv.common_node_rotation(start, end, [True, True])
+    assert abs(turn) == pytest.approx(np.pi, abs=1e-12)
+    # 10 deg and 20 deg give 15 deg
+    end = np.array([normal(i, np.radians(10.0)),
+                    normal(i, 2.0 + np.radians(20.0))])
+    assert dv.common_node_rotation(start, end, [True, True]) == (
+        pytest.approx(np.radians(15.0), abs=1e-12))
+    # an excluded satellite does not count, and no satellite gives 0
+    assert dv.common_node_rotation(start, end, [True, False]) == (
+        pytest.approx(np.radians(10.0), abs=1e-12))
+    assert dv.common_node_rotation(start, end, [False, False]) == 0.0
+    # an equatorial plane has no node and no weight
+    flat = np.array([[0.0, 0.0, 1.0]])
+    assert dv.common_node_rotation(
+        np.vstack([start[:1], flat]), np.vstack([end[:1], flat]),
+        [True, True]) == pytest.approx(np.radians(10.0), abs=1e-12)
+
+
+def test_phase_angles_grow_linearly_on_a_keplerian_orbit():
+    # e = 0.4: the true anomaly does not grow linearly, the mean anomaly
+    # does. The phase is then L = W + w + M, also across many orbits
+    a, e, i = 9000e3, 0.4, np.radians(30.0)
+    period = 2 * np.pi * np.sqrt(a**3 / MU)
+    times = np.arange(0.0, 5 * period, 600.0)
+    pos, vel = kepler_states(times, a, e, i, 0.7, 1.1)
+    phase, incl = dv.phase_angles(times, pos, vel, MU, period)
+    n = 2 * np.pi / period
+    np.testing.assert_allclose(phase - phase[0], n * times, atol=1e-9)
+    assert incl == pytest.approx(i)
+    # the unwrap does not need the period when the samples are close
+    phase2, _ = dv.phase_angles(times, pos, vel, MU, np.nan)
+    np.testing.assert_allclose(phase2 - phase2[0], n * times, atol=1e-9)
+
+
+def test_phase_angles_of_an_equatorial_orbit_have_no_nan():
+    a = 7000e3
+    times = np.arange(0.0, 86400.0, 900.0)
+    pos, vel, periods = walker_circular(times, a, 0.0, [0.0], [0.0], [0.3],
+                                        [0.0])
+    phase, incl = dv.phase_angles(times, pos[:, 0], vel[:, 0], MU,
+                                  periods[0])
+    assert np.all(np.isfinite(phase)) and incl == 0.0
+    np.testing.assert_allclose(phase - phase[0],
+                               2 * np.pi * times / periods[0], atol=1e-9)
+
+
+def test_phase_angles_see_a_node_turn_by_cos_i():
+    # the node turns by 3 deg, u does not change: the satellite moves by
+    # 3 deg x cos(i) along the orbit
+    a, i = 7000e3, np.radians(55.0)
+    times = TIMES14
+    shift = np.radians(3.0)
+    pos, vel, periods = walker_circular(times, a, i, [0.4], [shift], [0.0],
+                                        [0.0])
+    phase, _ = dv.phase_angles(times, pos[:, 0], vel[:, 0], MU, periods[0])
+    nominal = 2 * np.pi * times / periods[0]
+    np.testing.assert_allclose(phase - phase[0] - nominal,
+                               shift * np.cos(i) * times / times[-1],
+                               atol=1e-9)
+
+
+def test_phase_dv_matches_the_formula():
+    # 0.01 rad in 14 days at a = 6000 km: (2/3) x 6e6 x 0.01 / 1209600
+    # = 0.0331 m/s
+    span = 14 * 86400.0
+    assert float(dv.phase_dv(6000e3, -0.01, span)) == pytest.approx(
+        (2.0 / 3.0) * 6000e3 * 0.01 / span / 1000)
+    assert float(dv.phase_dv(6000e3, 0.01, span)) == pytest.approx(
+        3.307e-5, rel=1e-3)
+    np.testing.assert_array_equal(dv.phase_dv([6e6, 7e6], [0.1, 0.2], 0.0),
+                                  [0.0, 0.0])
+
+
+@pytest.mark.parametrize("e", [0.0, 0.2])
+def test_common_node_drift_of_all_planes_costs_nothing(e):
+    # 3 planes of 2 satellites, all nodes turn by 2 deg about the pole in
+    # 14 days. The Walker pattern stays the same, so the cost is 0. Without
+    # the common turn, each satellite paid a plane change of
+    # 2 deg x sin(55 deg) (about 22 m/s for e = 0, 18 m/s for e = 0.2)
+    a, i = 8000e3, np.radians(55.0)
+    shift = np.radians(2.0)
+    raan0, u0 = walker_layout(3, 2)
+    times = np.arange(0.0, 14 * 86400.0, 1800.0)
+    if e == 0.0:
+        pos, vel, periods = walker_circular(times, a, i, raan0,
+                                            [shift] * 6, u0, [0.0] * 6)
+    else:
+        # eccentric orbits: the line of apsides turns with the plane
+        span = times[-1] - times[0]
+        n = np.sqrt(MU / a**3)
+        pos = np.empty((times.size, 6, 3))
+        vel = np.empty((times.size, 6, 3))
+        for j in range(6):
+            for k, t in enumerate(times):
+                p, v = kepler_states([t + u0[j] / n], a, e, i,
+                                     raan0[j] + shift * t / span, 0.5)
+                pos[k, j], vel[k, j] = p[0], v[0]
+        periods = np.full(6, 2 * np.pi / n)
+
+    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    # the window means of a turning eccentricity vector leave about 1e-8
+    # km/s (0.01 mm/s) for e = 0.2, which is 4e-7 of the old cost
+    np.testing.assert_allclose(result, 0.0, atol=1e-9 if e == 0.0 else 1e-7)
+
+    planeOnly = float(dv.calc_dv(a, e, normal(i, 0.0), a, e,
+                                 normal(i, shift), MU))
+    assert planeOnly > 0.015
+
+
+def test_one_plane_turning_differently_is_charged():
+    # planes 1 and 2 turn by 1 deg, plane 3 by 1.6 deg. The cheapest
+    # common turn is 1 deg: then 4 satellites need no plane change and 2
+    # need 0.6 deg (the circular mean, 1.2 deg, would cost all 6). Each
+    # satellite pays the plane change of its node change less the common
+    # turn, and the phase error (node change - common turn) cos(i)
+    # relative to the others
+    a, i = 7000e3, np.radians(55.0)
+    raan0, u0 = walker_layout(3, 2)
+    shifts = np.radians([1.0, 1.0, 1.0, 1.0, 1.6, 1.6])
+    times = TIMES14
+    span = times[-1] - times[0]
+    pos, vel, periods = walker_circular(times, a, i, raan0, shifts, u0,
+                                        [0.0] * 6)
+
+    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+
+    rest = shifts - np.radians(1.0)
+    phase = np.cos(i) * rest
+    phase = phase - np.mean(phase)
+    expected = [float(dv.calc_dv(a, 0.0, normal(i, 0.0), a, 0.0,
+                                 normal(i, x), MU)) for x in rest]
+    expected = np.array(expected) + (2.0 / 3.0) * a * np.abs(
+        phase) / span / 1000
+    # the window means turn the normal on a great circle, not about the
+    # pole, so the node changes agree to about 1e-6 of the turn; the
+    # search finds the turn to about 1e-9 rad
+    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-8)
+    # the plane that turns differently pays the most
+    assert result[4] > 100 * result[0] > 0.0
+
+    # the circular mean of the node changes is a worse common turn
+    mean = np.arctan2(np.sum(np.sin(shifts)), np.sum(np.cos(shifts)))
+    atMean = sum(float(dv.calc_dv(a, 0.0, normal(i, 0.0), a, 0.0,
+                                  normal(i, x), MU)) for x in shifts - mean)
+    assert atMean > 1.3 * np.sum(expected)
+
+
+def test_common_drift_along_the_orbits_costs_nothing():
+    # every satellite moves 0.05 rad ahead of its nominal motion in 14
+    # days: the slots move together, so nothing is charged
+    a, i = 7000e3, np.radians(55.0)
+    raan0, u0 = walker_layout(2, 3)
+    pos, vel, periods = walker_circular(TIMES14, a, i, raan0, [0.0] * 6,
+                                        u0, [0.05] * 6)
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    np.testing.assert_allclose(result, 0.0, atol=1e-12)
+
+
+def test_one_satellite_drifting_ahead_is_charged_with_the_formula():
+    # satellite 0 of 6 moves 0.02 rad ahead of its slot in 14 days. The
+    # mean drift is 0.02 / 6, so the phase errors are 0.02 x 5 / 6 for
+    # satellite 0 and -0.02 / 6 for the others:
+    #   dv = (2 / 3) a |phase error| / span
+    a, i = 7000e3, np.radians(55.0)
+    raan0, u0 = walker_layout(2, 3)
+    extra = [0.02, 0.0, 0.0, 0.0, 0.0, 0.0]
+    times = TIMES14
+    span = times[-1] - times[0]
+    pos, vel, periods = walker_circular(times, a, i, raan0, [0.0] * 6, u0,
+                                        extra)
+
+    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+
+    errors = np.array([0.02 * 5 / 6] + [0.02 / 6] * 5)
+    expected = (2.0 / 3.0) * a * errors / span / 1000
+    np.testing.assert_allclose(result, expected, rtol=1e-6)
+    # by hand for satellite 0: (2/3) x 7e6 x 0.01667 / 1208700 = 0.0644 m/s
+    assert result[0] == pytest.approx(6.44e-5, rel=1e-3)
+    # the rate per year is the same correction times YEAR / span
+    rate = dv.station_keeping_dv(times, pos, vel, periods, MU, 0.5)
+    np.testing.assert_allclose(rate, expected * dv.YEAR / span, rtol=1e-6)
+
+
+@pytest.mark.filterwarnings("error")
+def test_nan_satellites_do_not_change_the_common_means():
+    # satellites 0 to 3 of a design drift differently in node and phase.
+    # Satellite 4 has a NaN sample and satellite 5 is not a closed ellipse
+    # (e > 1). Both have the delta v NaN, and the others get the same
+    # values, bit for bit, as without them
+    a, i = 7000e3, np.radians(55.0)
+    raan0, u0 = walker_layout(2, 3)
+    pos, vel, periods = walker_circular(
+        TIMES14, a, i, raan0, np.radians([1.0, 1.0, 1.5, 0.5, 9.0, 9.0]),
+        u0, [0.01, 0.0, -0.02, 0.0, 5.0, 5.0])
+    pos[100, 4] = np.nan
+    vel[:, 5] *= 1.6   # faster than the escape speed
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    alone = dv.correction_dv(TIMES14, pos[:, :4], vel[:, :4], periods[:4],
+                             MU, 0.5)
+    assert np.all(np.isnan(result[4:]))
+    assert np.all(np.isfinite(alone)) and np.all(alone > 0.0)
+    np.testing.assert_array_equal(result[:4], alone)
+
+
+def test_a_single_satellite_pays_no_node_or_phase_drift():
+    # the defined behaviour for a design of one satellite: the common means
+    # are its own drifts, so a node drift and a phase drift cost nothing,
+    # but a change of the inclination is still charged
+    a, i = 7000e3, np.radians(55.0)
+    pos, vel, periods = walker_circular(TIMES14, a, i, [0.3],
+                                        [np.radians(2.0)], [0.0], [0.05])
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    assert result.shape == (1,)
+    assert result[0] == pytest.approx(0.0, abs=1e-9)
+
+    times, pos, vel, periods = linear_inclination_drift(
+        14, np.radians(0.1) / 86400.0, a=a)
+    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    v = np.sqrt(MU / a)
+    assert result[0] == pytest.approx(
+        2 * v * np.sin(np.radians(0.1) * (times[-1] / 86400.0) / 2) / 1000,
+        rel=1e-6)
+
+
+def test_best_common_turn_finds_the_cheapest_angle():
+    # a synthetic cost |angle - 0.3| + |angle - 0.3| + |angle - 2.0| per
+    # satellite: the cheapest angle is 0.3 (two satellites against one),
+    # not the mean 0.87
+    targets = np.array([0.3, 0.3, 2.0])
+
+    def cost(angle):
+        return np.abs(np.angle(np.exp(1j * (angle - targets))))
+
+    turn = dv.best_common_turn(cost, [True, True, True])
+    assert turn == pytest.approx(0.3, abs=1e-8)
+    # an excluded satellite does not count: the cost is then flat between
+    # 0.3 and 2.0, and the result is in that range
+    turn = dv.best_common_turn(cost, [True, False, True])
+    assert 0.3 - 1e-8 <= turn <= 2.0 + 1e-8
+    # no valid satellite gives 0
+    assert dv.best_common_turn(cost, [False, False, False]) == 0.0
+    # the result is never worse than a candidate, and it is in -pi to pi
+    targets = np.array([3.1, 3.1, -3.1])
+    turn = dv.best_common_turn(cost, [True] * 3, candidates=(0.0, 3.1))
+    assert -np.pi <= turn <= np.pi
+    assert np.sum(cost(turn)) <= np.sum(cost(3.1)) + 1e-12
+
+
+def test_common_turn_never_costs_more_than_no_turn(monkeypatch):
+    # eccentric orbits whose lines of apsides turn by 20 deg about the pole
+    # while their nodes turn by -10 deg: a turn by the mean node change
+    # would add an apsidal cost to every satellite. The cheapest common turn
+    # is used, so the result is never above the cost without a turn
+    a, e, i = 9000e3, 0.4, np.radians(20.0)
+    times = np.arange(0.0, 14 * 86400.0, 1800.0)
+    span = times[-1] - times[0]
+    n = np.sqrt(MU / a**3)
+    raan0, u0 = walker_layout(3, 2)
+    pos = np.empty((times.size, 6, 3))
+    vel = np.empty((times.size, 6, 3))
+    for j in range(6):
+        for k, t in enumerate(times):
+            node = raan0[j] - np.radians(10.0) * t / span
+            aop = 0.5 + np.radians(30.0) * t / span
+            p, v = kepler_states([t + u0[j] / n], a, e, i, node, aop)
+            pos[k, j], vel[k, j] = p[0], v[0]
+    periods = np.full(6, 2 * np.pi / n)
+
+    result = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+
+    noTurn = {}
+    best = dv.best_common_turn
+
+    def spy(cost, valid, candidates=(0.0, )):
+        noTurn["cost"] = cost(0.0)
+        noTurn["node"] = cost(candidates[1])
+        return best(cost, valid, candidates)
+
+    monkeypatch.setattr(dv, "best_common_turn", spy)
+    again = dv.correction_dv(times, pos, vel, periods, MU, 0.5)
+    np.testing.assert_array_equal(again, result)
+    assert np.sum(result) <= np.sum(noTurn["cost"])
+    assert np.sum(result) < np.sum(noTurn["node"])
+
+
+def test_common_turn_moves_each_satellite_by_its_own_cos_i():
+    # three satellites at i = 30, 55 and 80 deg (not a Walker pattern, so
+    # the inclinations differ). All the nodes turn by 2 deg about the pole
+    # in 14 days, and nothing else changes: a rigid turn, which is free.
+    # The turn also moves each satellite along its orbit, by 2 deg x
+    # cos(i). This differs for each satellite, so the cost is 0 only if the
+    # common turn removes cos(i) x turn from the phase drift of each one
+    a = 7000e3
+    shift = np.radians(2.0)
+    states = [walker_circular(TIMES14, a, np.radians(inc), [node],
+                              [shift], [u], [0.0])
+              for inc, node, u in ((30.0, 0.0, 0.0), (55.0, 2.0, 1.0),
+                                   (80.0, 4.0, 2.0))]
+    pos = np.concatenate([s[0] for s in states], axis=1)
+    vel = np.concatenate([s[1] for s in states], axis=1)
+    periods = np.concatenate([s[2] for s in states])
+
+    result = dv.correction_dv(TIMES14, pos, vel, periods, MU, 0.5)
+    # the window means turn each normal on a great circle, not about the
+    # pole, and this differs a little with i: less than 1e-7 km/s stays,
+    # which is less than 1e-5 of the plane change without the turn
+    np.testing.assert_allclose(result, 0.0, atol=2e-7)
+
+    # without the cos(i) term the phase errors would be (cos(i) - mean)
+    # x 2 deg, which costs more than 1e-5 km/s for the satellite at 80 deg
+    span = TIMES14[-1] - TIMES14[0]
+    cosines = np.cos(np.radians([30.0, 55.0, 80.0]))
+    wrong = dv.phase_dv(a, (cosines - np.mean(cosines)) * shift, span)
+    assert wrong[2] > 1e-5

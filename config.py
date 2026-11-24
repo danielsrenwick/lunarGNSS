@@ -48,8 +48,11 @@ RUN_SETTINGS_FILE = "settings.yaml"
 #   3  the delta v is a rate in km/s per year, not the total for one run,
 #      and the limits are constraints.max_dv_per_year and
 #      results.max_dv_per_year
+#   4  the delta v does not count a turn of all the orbits together about
+#      the lunar pole, and it counts the phase drift of each satellite
+#      relative to the others (dv.py)
 # A settings file without the key (config.yaml) is read as this version
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # the first version with the delta v in km/s per year. An older stored
 # run has the delta v in km/s for the run, so its generations cannot be
 # compared with the new values (see read_settings)

@@ -24,7 +24,10 @@
 # takes effect.
 # A run whose settings.yaml has a schema_version before 3 has the delta v
 # in km/s for the run, not in km/s per year. main() stops for it with
-# config.OldDeltaVError, also with --config.
+# config.OldDeltaVError, also with --config. A run of version 3 has the
+# delta v in km/s per year, but without the common node turn and the phase
+# drift of version 4 (dv.py). read_settings() refuses it as another
+# version; with --config only the unit is checked, so it is read.
 #
 # This script does not import main.py at import time. When numpy unpickles
 # a generation file, pickle imports main.py (for the iterationProblem class)

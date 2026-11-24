@@ -47,8 +47,11 @@ moon:
 # one orbital period, but each averaging window is at most this fraction of
 # the run. 0.5 is the largest value at which the two windows cannot overlap.
 # The delta v includes the cost to turn the line of apsides back (dv.py).
-# It is a rate in km/s per year: the correction for the run, divided by the
-# run time and multiplied by one year
+# A turn of all the orbits together about the lunar pole costs nothing,
+# because it keeps the Walker pattern. The drift of each satellite
+# along its orbit relative to the others (out of its Walker slot) has a
+# cost. The delta v is a rate in km/s per year: the correction for the run,
+# divided by the run time and multiplied by one year
 delta_v:
   window_max_fraction: 0.5
 

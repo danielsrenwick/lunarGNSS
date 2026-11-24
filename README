@@ -187,7 +187,10 @@ when the same settings give other objective values. Version 2 has the
 delta v with the turn of the line of apsides. Version 3 has the delta v
 as a rate in km/s per year, with the limits constraints.max_dv_per_year
 and results.max_dv_per_year (they were max_dv, in km/s for one run).
-main.py does not read a settings.yaml of another version. For a run
+Version 4 has the delta v without the common turn of the orbits about the
+lunar pole, and with the phase drift of each satellite (see "Station-keeping
+delta v" below). main.py does not read a settings.yaml of another version,
+so a run of version 3 cannot resume: start it again. For a run
 stored with version 1 or 2, main.py --resume and dataPrep.py stop with
 OldDeltaVError: the delta v definition changed from km/s per run to km/s
 per year, so the generations of that run cannot be compared with new
@@ -251,6 +254,38 @@ degrees in 14 days at a = 10,000 km, and by tens of degrees above about
 the start and the end orbit. This cost is added to the two burns for a,
 e and the plane, so the total is an upper limit. It is 0 for a circular
 orbit.
+
+The satellites of a design are compared with each other, not only each
+with its own start orbit. The Earth and the lunar J2 turn the nodes of all
+the planes about the lunar pole (the z axis of the Moon inertial frame).
+A turn of all the orbits together about the pole keeps the Walker pattern
+and the coverage, so no burn is needed for it. The model turns the end
+orbit of every satellite (its plane and its line of apsides) back about
+the pole by one common angle before it compares it with the start orbit.
+Every common angle is free, so the model uses the angle that gives the
+lowest total delta v (dv.best_common_turn: 0, the circular mean of the
+node changes and a grid of 5 deg are tried, and the best one is refined).
+The mean node change alone is not used, because the Earth also turns the
+lines of apsides. For an eccentric or a near-equatorial orbit that turn is
+often larger, so a turn by the mean node change added an apsidal cost to
+every satellite. The common turn can never give more delta v than no turn.
+The inclination changes, and the node and apsidal changes of each orbit
+relative to the others, still cost delta v. A satellite whose delta v is
+NaN is not used for the common turn or for the mean phase drift. In a
+design of one satellite the common turn and the mean phase drift are those
+of the satellite, so its node drift and its phase drift are free.
+
+The phase of each satellite along its orbit keeps it in its Walker slot.
+The model takes the phase L - (1 - cos i)(W - W0) (mean longitude L =
+W + w + M, node W) at each sample, averages it over the same windows as
+the other elements and extends its drift to the whole run. It then removes
+the nominal motion of the initial orbit, the move along the orbit that
+the common turn gives (turn cos i), and the mean drift of the
+constellation: a drift of all the satellites together keeps the slots.
+The rest, dlam, is moved back with two tangential burns in the time of the
+run (span): 2/3 a |dlam| / span. If the phase error grows at a constant
+rate, this cost for one run does not grow with the run, so its rate per
+year is smaller for a longer run.
 
 The objective is a rate in km/s per year, not the correction for one run.
 dv.station_keeping_dv divides the correction by the time span from the

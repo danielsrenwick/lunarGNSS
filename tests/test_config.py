@@ -354,7 +354,7 @@ def test_dumped_file_has_the_version_and_the_source(tmp_path):
     text = open(path, encoding="utf-8").read()
     assert "# source: %s\n" % original.source in text
     data = yaml.safe_load(text)
-    assert data["schema_version"] == config.SCHEMA_VERSION == 3
+    assert data["schema_version"] == config.SCHEMA_VERSION == 4
     assert "source" not in data
     # the sections are in the order of config.yaml, and each range is on
     # one line
@@ -374,14 +374,18 @@ def test_dump_replaces_an_old_file(tmp_path):
 
 def test_schema_version_is_checked(tmp_path):
     data = copy.deepcopy(default_data())
-    data["schema_version"] = 3
+    data["schema_version"] = 4
     assert config.read_settings(write(tmp_path, data)).moon.flattening == (
         0.0012)
-    # a version from a later program is not read either
-    data["schema_version"] = 4
-    with pytest.raises(ValueError, match="schema_version 4") as error:
-        config.read_settings(write(tmp_path, data))
-    assert not isinstance(error.value, config.OldDeltaVError)
+    # version 3 has the delta v per year without the common node turn and
+    # the phase drift: a run of it must not resume with the new delta v.
+    # A version from a later program is not read either
+    for version in (3, 5):
+        data["schema_version"] = version
+        with pytest.raises(ValueError,
+                           match="schema_version %d" % version) as error:
+            config.read_settings(write(tmp_path, data))
+        assert not isinstance(error.value, config.OldDeltaVError)
 
 
 def old_run_settings(tmp_path, version):
