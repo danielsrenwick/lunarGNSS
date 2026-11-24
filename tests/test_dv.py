@@ -1,0 +1,452 @@
+"""Tests for dv.py (pure numpy, synthetic orbits only)."""
+import numpy as np
+import pytest
+
+import dv
+
+# synthetic gravitational parameter, close to the lunar value (m^3/s^2)
+MU = 4.9048695e12
+
+
+def state_from_elements(a, e, i, raan, aop, nu, mu=MU):
+    """Return position and velocity for Keplerian elements (true anomaly nu).
+
+    Uses the perifocal formulas and the 3-1-3 rotation, independently of
+    the code under test. nu can be an array.
+    """
+    nu = np.atleast_1d(np.asarray(nu, dtype=float))
+    p = a * (1 - e * e)
+    rMag = p / (1 + e * np.cos(nu))
+    rPf = np.stack([rMag * np.cos(nu), rMag * np.sin(nu), 0 * nu], axis=-1)
+    vPf = np.sqrt(mu / p) * np.stack([-np.sin(nu), e + np.cos(nu), 0 * nu],
+                                     axis=-1)
+
+    cO, sO = np.cos(raan), np.sin(raan)
+    ci, si = np.cos(i), np.sin(i)
+    cw, sw = np.cos(aop), np.sin(aop)
+    rot = np.array([
+        [cO * cw - sO * sw * ci, -cO * sw - sO * cw * ci, sO * si],
+        [sO * cw + cO * sw * ci, -sO * sw + cO * cw * ci, -cO * si],
+        [sw * si, cw * si, ci],
+    ])
+    return rPf @ rot.T, vPf @ rot.T
+
+
+def normal(i, raan):
+    """Unit orbit normal for inclination i and RAAN raan."""
+    return np.array(
+        [np.sin(raan) * np.sin(i), -np.cos(raan) * np.sin(i), np.cos(i)])
+
+
+# ---------------------------------------------------------------------------
+# osculating_elements
+# ---------------------------------------------------------------------------
+def test_osculating_elements_circular_orbit():
+    a = 3000e3
+    i = np.radians(55.0)
+    raan = np.radians(40.0)
+    r, v = state_from_elements(a, 0.0, i, raan, 0.0,
+                               np.linspace(0, 2 * np.pi, 13))
+
+    aOut, eOut, iOut, hOut = dv.osculating_elements(r, v, MU)
+
+    assert aOut.shape == (13,)
+    assert hOut.shape == (13, 3)
+    np.testing.assert_allclose(aOut, a, rtol=1e-12)
+    np.testing.assert_allclose(eOut, 0.0, atol=1e-12)
+    np.testing.assert_allclose(iOut, i, atol=1e-12)
+    np.testing.assert_allclose(hOut, np.tile(normal(i, raan), (13, 1)),
+                               atol=1e-12)
+
+
+def test_osculating_elements_eccentric_orbit():
+    a = 12000e3
+    e = 0.4
+    i = np.radians(70.0)
+    raan = np.radians(200.0)
+    aop = np.radians(90.0)
+    r, v = state_from_elements(a, e, i, raan, aop,
+                               np.linspace(-3.0, 3.0, 25))
+
+    aOut, eOut, iOut, hOut = dv.osculating_elements(r, v, MU)
+
+    np.testing.assert_allclose(aOut, a, rtol=1e-10)
+    np.testing.assert_allclose(eOut, e, atol=1e-12)
+    np.testing.assert_allclose(iOut, i, atol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(hOut, axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(hOut[0], normal(i, raan), atol=1e-12)
+
+
+def test_osculating_elements_periapsis_by_hand():
+    # at periapsis r = a (1 - e) and v = sqrt(mu (1 + e) / (a (1 - e)))
+    a = 5000e3
+    e = 0.2
+    rp = a * (1 - e)
+    vp = np.sqrt(MU * (1 + e) / rp)
+    r = np.array([[rp, 0.0, 0.0]])
+    v = np.array([[0.0, vp, 0.0]])
+
+    aOut, eOut, iOut, hOut = dv.osculating_elements(r, v, MU)
+
+    np.testing.assert_allclose(aOut, [a], rtol=1e-12)
+    np.testing.assert_allclose(eOut, [e], atol=1e-12)
+    np.testing.assert_allclose(iOut, [0.0], atol=1e-12)
+    np.testing.assert_allclose(hOut, [[0.0, 0.0, 1.0]], atol=1e-12)
+
+
+def test_osculating_elements_retrograde_inclination():
+    i = np.radians(150.0)
+    r, v = state_from_elements(4000e3, 0.1, i, 0.3, 0.2, [0.5])
+    _, _, iOut, _ = dv.osculating_elements(r, v, MU)
+    np.testing.assert_allclose(iOut, [i], atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# averaging_windows
+# ---------------------------------------------------------------------------
+def test_averaging_windows_normal_case():
+    times = np.arange(0.0, 10000.0, 100.0)  # 0 ... 9900
+    first, last = dv.averaging_windows(times, 1000.0)
+
+    assert first.dtype == bool and last.dtype == bool
+    # t - t0 < 1000 -> 0 ... 900 (10 samples)
+    np.testing.assert_array_equal(np.flatnonzero(first), np.arange(10))
+    # t_end - t < 1000 -> 9000 ... 9900 (10 samples), 8900 is excluded
+    np.testing.assert_array_equal(np.flatnonzero(last), np.arange(90, 100))
+
+    # a sample exactly one period from t0 is excluded (strict inequality)
+    first, last = dv.averaging_windows(times, 900.0)
+    np.testing.assert_array_equal(np.flatnonzero(first), np.arange(9))
+    np.testing.assert_array_equal(np.flatnonzero(last), np.arange(91, 100))
+
+
+def test_averaging_windows_period_shorter_than_step():
+    times = np.arange(0.0, 5000.0, 900.0)
+    first, last = dv.averaging_windows(times, 10.0)
+    np.testing.assert_array_equal(np.flatnonzero(first), [0])
+    np.testing.assert_array_equal(np.flatnonzero(last), [len(times) - 1])
+
+
+@pytest.mark.parametrize("period", [0.0, -5.0, float("nan")])
+def test_averaging_windows_degenerate_period_keeps_one_sample(period):
+    times = np.array([0.0, 1.0, 2.0])
+    first, last = dv.averaging_windows(times, period)
+    np.testing.assert_array_equal(first, [True, False, False])
+    np.testing.assert_array_equal(last, [False, False, True])
+
+
+def test_averaging_windows_period_longer_than_span():
+    times = np.array([0.0, 1.0, 2.0])
+    first, last = dv.averaging_windows(times, 100.0)
+    assert first.all()
+    assert last.all()
+
+
+def test_averaging_windows_single_sample():
+    first, last = dv.averaging_windows(np.array([5.0]), 100.0)
+    np.testing.assert_array_equal(first, [True])
+    np.testing.assert_array_equal(last, [True])
+
+
+def test_averaging_windows_empty_raises():
+    with pytest.raises(ValueError):
+        dv.averaging_windows(np.array([]), 1.0)
+
+
+# ---------------------------------------------------------------------------
+# window_length and window_centres
+# ---------------------------------------------------------------------------
+def test_window_length_is_one_period_for_short_periods():
+    times = np.arange(0.0, 14 * 86400.0, 900.0)
+    assert dv.window_length(times, 3600.0) == pytest.approx(3600.0)
+    # exactly half of the span is still allowed
+    span = times[-1] - times[0]
+    assert dv.window_length(times, span / 2) == pytest.approx(span / 2)
+
+
+@pytest.mark.parametrize("period_days", [7.5, 11.6, 14.0, 30.0])
+def test_window_length_is_limited_so_windows_never_overlap(period_days):
+    # periods from half the run to more than the run (R-dv-1 / R-phys-1)
+    times = np.arange(0.0, 14 * 86400.0, 900.0)
+    window = dv.window_length(times, period_days * 86400.0)
+    span = times[-1] - times[0]
+    assert window == pytest.approx(span / 2)
+    first, last = dv.averaging_windows(times, window)
+    assert not np.any(first & last)
+    assert first.any() and last.any()
+
+
+def test_window_length_fraction_and_nan():
+    times = np.arange(0.0, 1000.0, 10.0)  # span 990 s
+    assert dv.window_length(times, 5000.0, max_fraction=0.25) == \
+        pytest.approx(247.5)
+    assert np.isnan(dv.window_length(times, float("nan")))
+    # a single sample: the span and the window are 0, and each mask holds
+    # the one sample
+    assert dv.window_length(np.array([3.0]), 100.0) == 0.0
+
+
+def test_window_centres_are_mean_sample_times():
+    times = np.arange(0.0, 10000.0, 100.0)
+    first, last = dv.averaging_windows(times, 1000.0)
+    c0, c1 = dv.window_centres(times, first, last)
+    assert c0 == pytest.approx(450.0)
+    assert c1 == pytest.approx(9450.0)
+
+
+# ---------------------------------------------------------------------------
+# extrapolate_elements
+# ---------------------------------------------------------------------------
+def test_extrapolate_elements_linear_in_time():
+    start = (7000e3, 0.02, 0.5, normal(0.5, 0.0))
+    end = (7100e3, 0.03, 0.6, normal(0.5, 0.0))
+    a, e, i, h = dv.extrapolate_elements(start, end, 100.0, 300.0, 400.0)
+    # s = (400 - 100) / (300 - 100) = 1.5
+    assert float(a) == pytest.approx(7150e3)
+    assert float(e) == pytest.approx(0.035)
+    assert float(i) == pytest.approx(0.65)
+    np.testing.assert_allclose(h, normal(0.5, 0.0), atol=1e-12)
+
+    # backwards in time to t = 0: s = -0.5
+    a, e, _, _ = dv.extrapolate_elements(start, end, 100.0, 300.0, 0.0)
+    assert float(a) == pytest.approx(6950e3)
+    assert float(e) == pytest.approx(0.015)
+
+    # at the window centres the window means are returned
+    a, _, _, h = dv.extrapolate_elements(start, end, 100.0, 300.0, 300.0)
+    assert float(a) == pytest.approx(7100e3)
+    np.testing.assert_allclose(h, normal(0.5, 0.0), atol=1e-12)
+
+
+def test_extrapolate_elements_turns_the_normal_at_a_constant_rate():
+    i = np.radians(30.0)
+    h0 = np.array([0.0, 0.0, 1.0])
+    h1 = np.array([0.0, np.sin(i), np.cos(i)])
+    start = (7000e3, 0.0, 0.0, h0)
+    end = (7000e3, 0.0, i, h1)
+    for s in (-1.0, 0.5, 2.0, 3.0):
+        _, _, _, h = dv.extrapolate_elements(start, end, 0.0, 1.0, s)
+        assert np.linalg.norm(h) == pytest.approx(1.0)
+        # the normal stays in the plane of h0 and h1 ...
+        assert h[0] == pytest.approx(0.0, abs=1e-15)
+        # ... and turns by s times the angle between them
+        assert float(dv.plane_change_angle(h0, h)) == pytest.approx(
+            abs(s) * i, rel=1e-12)
+
+
+def test_extrapolate_elements_vectorised_and_parallel_normals():
+    h0 = np.array([[0.0, 0.0, 1.0], normal(1.0, 0.0)])
+    # satellite 0 keeps its plane, satellite 1 moves its RAAN by 1 deg
+    h1 = np.array([[0.0, 0.0, 2.0], normal(1.0, np.radians(1.0))])
+    start = (np.array([7e6, 8e6]), np.array([0.0, 0.1]), np.zeros(2), h0)
+    end = (np.array([7e6, 8e6]), np.array([0.0, 0.1]), np.zeros(2), h1)
+    a, e, _, h = dv.extrapolate_elements(start, end, 0.0, 1.0, 2.0)
+    assert h.shape == (2, 3)
+    assert np.all(np.isfinite(h))
+    np.testing.assert_allclose(h[0], [0.0, 0.0, 1.0], atol=1e-15)
+    angle = dv.plane_change_angle(h0[1], h1[1])
+    assert float(dv.plane_change_angle(h0[1], h[1])) == pytest.approx(
+        2 * angle, rel=1e-12)
+
+
+def test_extrapolate_elements_eccentricity_stops_at_zero():
+    start = (7e6, 0.010, 0.0, [0.0, 0.0, 1.0])
+    end = (7e6, 0.004, 0.0, [0.0, 0.0, 1.0])
+    _, e, _, _ = dv.extrapolate_elements(start, end, 0.0, 1.0, 2.0)
+    assert float(e) == 0.0
+
+
+def test_extrapolate_elements_without_baseline_returns_start():
+    start = (7e6, 0.01, 0.2, [0.0, 0.0, 1.0])
+    end = (7.1e6, 0.02, 0.3, [0.0, 1.0, 0.0])
+    a, e, i, h = dv.extrapolate_elements(start, end, 5.0, 5.0, 100.0)
+    assert float(a) == 7e6 and float(e) == 0.01 and float(i) == 0.2
+    np.testing.assert_allclose(h, [0.0, 0.0, 1.0])
+
+
+# ---------------------------------------------------------------------------
+# mean_elements
+# ---------------------------------------------------------------------------
+def test_mean_elements_removes_short_period_oscillation():
+    # synthetic osculating elements: a constant mean value plus an
+    # oscillation at twice the orbital frequency (a typical short-period
+    # term). The average over exactly one period gives the mean value back.
+    period = 7200.0
+    times = np.arange(0.0, 3 * period, 60.0)
+    first, last = dv.averaging_windows(times, period)
+    phase = 2 * np.pi * times / period
+
+    a = 3000e3 + 5e3 * np.sin(2 * phase)
+    e = 0.01 + 0.002 * np.cos(2 * phase)
+    i = np.radians(50.0) + 1e-3 * np.sin(2 * phase)
+    h = np.tile(normal(np.radians(50.0), 0.0), (times.size, 1))
+
+    for mask in (first, last):
+        aMean, eMean, iMean, hMean = dv.mean_elements(
+            a[mask], e[mask], i[mask], h[mask])
+        assert aMean == pytest.approx(3000e3, rel=1e-12)
+        assert eMean == pytest.approx(0.01, rel=1e-10)
+        assert iMean == pytest.approx(np.radians(50.0), rel=1e-12)
+        np.testing.assert_allclose(hMean, normal(np.radians(50.0), 0.0),
+                                   atol=1e-12)
+
+    # a single osculating sample is far from the mean value
+    assert abs(a[first][15] - 3000e3) > 1e3
+
+
+def test_mean_elements_renormalises_normal_and_handles_satellites():
+    # two samples, two satellites
+    a = np.array([[1.0, 10.0], [3.0, 30.0]])
+    e = np.array([[0.1, 0.2], [0.3, 0.4]])
+    i = np.array([[0.5, 1.0], [0.7, 1.2]])
+    h = np.array([
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ])
+
+    aMean, eMean, iMean, hMean = dv.mean_elements(a, e, i, h)
+
+    np.testing.assert_allclose(aMean, [2.0, 20.0])
+    np.testing.assert_allclose(eMean, [0.2, 0.3])
+    np.testing.assert_allclose(iMean, [0.6, 1.1])
+    assert hMean.shape == (2, 3)
+    np.testing.assert_allclose(np.linalg.norm(hMean, axis=-1), 1.0)
+    np.testing.assert_allclose(hMean[0], [np.sqrt(0.5), np.sqrt(0.5), 0.0])
+    np.testing.assert_allclose(hMean[1], [0.0, 0.0, 1.0])
+
+
+# ---------------------------------------------------------------------------
+# plane_change_angle
+# ---------------------------------------------------------------------------
+def test_plane_change_angle_pure_raan_change():
+    # equal inclinations, different RAAN: the old formula |i2 - i1| gives
+    # zero, but the orbit planes are different
+    i = np.radians(60.0)
+    dRaan = np.radians(30.0)
+    h0 = normal(i, 0.0)
+    h1 = normal(i, dRaan)
+
+    oldAngle = abs(i - i)
+    expected = np.arccos(np.cos(i) ** 2 + np.sin(i) ** 2 * np.cos(dRaan))
+    angle = dv.plane_change_angle(h0, h1)
+
+    assert oldAngle == 0.0
+    assert expected > np.radians(20.0)
+    assert angle == pytest.approx(expected, abs=1e-12)
+
+
+def test_plane_change_angle_pure_inclination_change():
+    angle = dv.plane_change_angle(normal(0.4, 1.0), normal(0.5, 1.0))
+    assert angle == pytest.approx(0.1, abs=1e-12)
+
+
+def test_plane_change_angle_edges_and_scaling():
+    z = np.array([0.0, 0.0, 1.0])
+    assert dv.plane_change_angle(z, z) == 0.0
+    assert dv.plane_change_angle(z, -z) == pytest.approx(np.pi)
+    # normals that are not unit vectors give the same angle
+    assert dv.plane_change_angle(5 * z, [0.0, 2.0, 2.0]) == pytest.approx(
+        np.pi / 4)
+    # rounding that pushes the dot product above 1 does not give NaN
+    h = np.array([0.6, 0.8, 0.0]) * (1 + 1e-15)
+    assert np.isfinite(dv.plane_change_angle(h, h))
+
+
+def test_plane_change_angle_small_angle_is_accurate():
+    # arccos(dot) would lose precision here
+    angle = 1e-9
+    h1 = np.array([0.0, np.sin(angle), np.cos(angle)])
+    assert dv.plane_change_angle([0.0, 0.0, 1.0], h1) == pytest.approx(
+        angle, rel=1e-6)
+
+
+def test_plane_change_angle_vectorised():
+    h0 = np.tile([0.0, 0.0, 1.0], (4, 1))
+    angles = np.array([0.0, 0.1, 0.2, 0.3])
+    h1 = np.stack([np.zeros(4), np.sin(angles), np.cos(angles)], axis=-1)
+    np.testing.assert_allclose(dv.plane_change_angle(h0, h1), angles,
+                               atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# calc_dv
+# ---------------------------------------------------------------------------
+def test_calc_dv_zero_for_identical_orbits():
+    a = np.array([2000e3, 5000e3, 30000e3])
+    e = np.array([0.0, 0.1, 0.45])
+    h = np.stack([normal(0.3, 0.2), normal(1.2, 3.0), normal(1.5, 5.0)])
+
+    result = dv.calc_dv(a, e, h, a, e, h, MU)
+
+    assert result.shape == (3,)
+    assert np.all(np.isfinite(result))
+    np.testing.assert_allclose(result, 0.0, atol=1e-9)
+
+
+def test_calc_dv_coplanar_hohmann_matches_hand_value():
+    # circular end orbit r1 = 2000 km back to circular start orbit
+    # r2 = 2500 km. By hand (textbook Hohmann):
+    #   dv1 = sqrt(mu/r1) (sqrt(2 r2 / (r1 + r2)) - 1)   = 84.70 m/s
+    #   dv2 = sqrt(mu/r2) (1 - sqrt(2 r1 / (r1 + r2)))   = 80.11 m/s
+    #   total                                            = 164.82 m/s
+    r1 = 2000e3
+    r2 = 2500e3
+    z = [0.0, 0.0, 1.0]
+    textbook = (np.sqrt(MU / r1) * (np.sqrt(2 * r2 / (r1 + r2)) - 1) +
+                np.sqrt(MU / r2) * (1 - np.sqrt(2 * r1 /
+                                                (r1 + r2)))) / 1000
+
+    result = dv.calc_dv(r2, 0.0, z, r1, 0.0, z, MU)
+
+    assert float(result) == pytest.approx(0.16481741507, rel=1e-9)
+    assert float(result) == pytest.approx(textbook, rel=1e-12)
+
+
+def test_calc_dv_increases_with_plane_angle():
+    a = 3000e3
+    angles = np.radians([0.0, 0.5, 1.0, 5.0, 20.0, 60.0])
+    start = np.tile(normal(np.radians(45.0), 0.0), (angles.size, 1))
+    end = np.stack([normal(np.radians(45.0), x) for x in angles])
+
+    result = dv.calc_dv(np.full(angles.size, a), np.zeros(angles.size), start,
+                        np.full(angles.size, 2900e3), np.zeros(angles.size),
+                        end, MU)
+
+    assert np.all(np.diff(result) > 0)
+
+
+def test_calc_dv_pure_plane_change_matches_formula():
+    # same circular orbit, plane rotated by angle d: dv = 2 v sin(d / 2)
+    a = 2500e3
+    d = np.radians(3.0)
+    v = np.sqrt(MU / a)
+    result = dv.calc_dv(a, 0.0, normal(0.5, 0.0), a, 0.0, normal(0.5 + d, 0.0),
+                        MU)
+    assert float(result) == pytest.approx(2 * v * np.sin(d / 2) / 1000,
+                                          rel=1e-9)
+
+
+def test_calc_dv_raan_change_is_not_free():
+    # the old model gave zero for a pure RAAN change at equal inclination
+    a = 2500e3
+    i = np.radians(60.0)
+    result = dv.calc_dv(a, 0.0, normal(i, 0.0), a, 0.0,
+                        normal(i, np.radians(10.0)), MU)
+    assert float(result) > 0.01
+
+
+@pytest.mark.parametrize("end_a,end_e", [(-1e6, 0.1), (2000e3, 1.0),
+                                         (2000e3, 1.5), (float("nan"), 0.1),
+                                         (2000e3, float("nan"))])
+def test_calc_dv_invalid_orbit_gives_nan(end_a, end_e):
+    z = [0.0, 0.0, 1.0]
+    result = dv.calc_dv(2000e3, 0.1, z, end_a, end_e, z, MU)
+    assert np.isnan(result)
+
+
+def test_calc_dv_invalid_satellite_does_not_affect_others():
+    z = np.tile([0.0, 0.0, 1.0], (2, 1))
+    result = dv.calc_dv([2000e3, 2000e3], [0.0, 0.0], z, [2000e3, -1.0],
+                        [0.0, 0.0], z, MU)
+    assert result[0] == pytest.approx(0.0, abs=1e-12)
+    assert np.isnan(result[1])
