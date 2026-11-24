@@ -6,8 +6,10 @@ import surface
 # Orekit is imported inside __init__ and not at the top of the file, so
 # importing this module does not need (or start) the JVM; call
 # orekit_setup.init_orekit() before creating a moon object
+# flattening is moon.flattening of the settings file (None reads it here,
+# for old callers only)
 class moon:
-    def __init__(self):
+    def __init__(self, flattening=None):
         from org.orekit.bodies import OneAxisEllipsoid, CelestialBodyFactory
         from org.orekit.utils import Constants
 
@@ -15,7 +17,9 @@ class moon:
         # using Orekit to use for the gravitational model
         body = CelestialBodyFactory.getMoon()
         self.eqRadius = Constants.MOON_EQUATORIAL_RADIUS
-        self.flattening = settings.moon.flattening
+        if flattening is None:
+            flattening = settings.moon.flattening
+        self.flattening = flattening
 
         self.inertialFrame = body.getInertiallyOrientedFrame()
         self.bodyFrame = body.getBodyOrientedFrame()
@@ -35,7 +39,7 @@ class moon:
     # The old version built an Orekit DOPComputer for each point. Its
     # withMinElevation() returns a NEW computer, and the result was
     # discarded, so the 10 deg elevation mask was never applied. The DOP is
-    # now calculated in numpy (dop.py) with settings.simulation.min_elevation_deg
+    # now calculated in numpy (dop.py) with simulation.min_elevation_deg
     def defineGroundstations(self, points, alt):
         self.stationLat, self.stationLon = surface.fibonacci_points(points)
         self.stationPos, self.stationEnu = surface.station_geometry(

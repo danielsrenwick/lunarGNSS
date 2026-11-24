@@ -79,9 +79,11 @@ def test_default_file_has_the_values_of_the_old_config_py():
     assert s.orekit.data_file == os.path.join(REPO, "orekit-data.zip")
     assert s.orekit.jvm_max_heap == "2048m"
     assert s.constraints.penalty == 1.0e6
-    assert (s.constraints.max_satellites, s.constraints.max_gdop,
-            s.constraints.max_hdop, s.constraints.max_dv) == (60, 10.0,
-                                                              10.0, 1.0)
+    assert (s.constraints.max_gdop, s.constraints.max_hdop,
+            s.constraints.max_dv) == (10.0, 10.0, 1.0)
+    # the old config.py had a limit of 60 satellites; config.yaml now has
+    # no limit (null)
+    assert s.constraints.max_satellites is None
     assert s.parallel.cpus == 8
     assert s.parallel.max_tasks_per_child is None
     assert s.optimiser.generations_dir == os.path.join(REPO, "generations")
@@ -270,3 +272,274 @@ def test_bad_file_stops_the_import(tmp_path):
                          env=env, capture_output=True, text=True)
     assert run.returncode != 0
     assert "ValidationError" in run.stderr and "cpus" in run.stderr
+
+
+# ---------------------------------------------------------------------------
+# the settings stored with a run: dump_settings, diff_settings
+# ---------------------------------------------------------------------------
+def same_values(a, b):
+    """True if two Settings objects have the same values (not source)."""
+    return a.model_copy(update={"source": b.source}) == b
+
+
+def unusual_settings(tmp_path):
+    """Synthetic settings with a date that has microseconds and another
+    time zone, relative paths, None values, an infinite limit and floats
+    that have no short decimal form."""
+    data = copy.deepcopy(default_data())
+    data["simulation"]["initial_date"] = "2023-06-07T08:09:10.123456+05:30"
+    data["simulation"]["step_size"] = 0.1 + 0.2
+    data["moon"]["flattening"] = 1.0 / 3.0
+    data["integrator"]["min_step"] = 1.0e-20
+    data["constraints"]["max_gdop"] = float("inf")
+    data["orekit"]["jvm_max_heap"] = None
+    data["parallel"]["max_tasks_per_child"] = None
+    data["gravity"]["data_dir"] = "fields with space"
+    data["optimiser"]["generations_dir"] = "../runs"
+    data["optimiser"]["bounds"]["s"] = [4, 4]
+    data["results"]["weights"] = [0.1, 0.2, 0.3, 0.4]
+    folder = tmp_path / "source"
+    folder.mkdir()
+    return config.read_settings(write(folder, data, "custom.yaml"))
+
+
+def test_dumped_settings_read_back_equal(tmp_path):
+    original = unusual_settings(tmp_path)
+    path = config.dump_settings(original, str(tmp_path / "settings.yaml"))
+    assert path == str(tmp_path / "settings.yaml")
+    again = config.read_settings(path)
+    assert same_values(again, original)
+    assert config.diff_settings(original, again) == []
+    assert again.source == path
+    # the values that the round trip could change
+    assert again.simulation.initial_date == datetime.datetime(
+        2023, 6, 7, 2, 39, 10, 123456, tzinfo=datetime.timezone.utc)
+    assert again.simulation.step_size == 0.1 + 0.2
+    assert again.moon.flattening == 1.0 / 3.0
+    assert again.integrator.min_step == 1.0e-20
+    assert again.constraints.max_gdop == float("inf")
+    assert again.orekit.jvm_max_heap is None
+    assert again.parallel.max_tasks_per_child is None
+    assert again.optimiser.bounds.s == (4, 4)
+    assert again.results.weights == (0.1, 0.2, 0.3, 0.4)
+    assert again.gravity.data_dir == str(tmp_path / "source" /
+                                         "fields with space")
+    assert again.optimiser.generations_dir == str(tmp_path / "runs")
+
+
+def test_dumped_default_settings_read_back_equal(tmp_path):
+    original = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    again = config.read_settings(config.dump_settings(
+        original, str(tmp_path / "settings.yaml")))
+    assert same_values(again, original)
+
+
+def test_dumped_file_does_not_depend_on_its_folder(tmp_path):
+    # the paths are written absolute, so a moved file gives the same paths
+    original = unusual_settings(tmp_path)
+    path = config.dump_settings(original, str(tmp_path / "settings.yaml"))
+    moved = tmp_path / "a" / "b"
+    moved.mkdir(parents=True)
+    os.replace(path, str(moved / "settings.yaml"))
+    again = config.read_settings(str(moved / "settings.yaml"))
+    assert same_values(again, original)
+
+
+def test_dumped_file_has_the_version_and_the_source(tmp_path):
+    original = unusual_settings(tmp_path)
+    path = config.dump_settings(original, str(tmp_path / "settings.yaml"))
+    text = open(path, encoding="utf-8").read()
+    assert "# source: %s\n" % original.source in text
+    data = yaml.safe_load(text)
+    assert data["schema_version"] == config.SCHEMA_VERSION == 1
+    assert "source" not in data
+    # the sections are in the order of config.yaml, and each range is on
+    # one line
+    assert list(data)[1:] == list(default_data())
+    assert "  a: [5000.0, 50000.0]\n" in text
+    # no temporary file is left
+    assert sorted(os.listdir(str(tmp_path))) == ["settings.yaml", "source"]
+
+
+def test_dump_replaces_an_old_file(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("old: text\n", encoding="utf-8")
+    original = unusual_settings(tmp_path)
+    config.dump_settings(original, str(path))
+    assert same_values(config.read_settings(str(path)), original)
+
+
+def test_schema_version_is_checked(tmp_path):
+    data = copy.deepcopy(default_data())
+    data["schema_version"] = 1
+    assert config.read_settings(write(tmp_path, data)).moon.flattening == (
+        0.0012)
+    data["schema_version"] = 2
+    with pytest.raises(ValueError, match="schema_version 2"):
+        config.read_settings(write(tmp_path, data))
+
+
+def test_diff_of_equal_settings_is_empty(tmp_path):
+    a = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    b = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    b.source = str(tmp_path / "other.yaml")
+    # the source is not a setting
+    assert config.diff_settings(a, b) == []
+
+
+def test_diff_gives_each_changed_key_in_field_order():
+    a = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    b = a.model_copy(deep=True)
+    b.results.theta = 2.0
+    b.simulation.duration = 3600.0
+    b.optimiser.bounds.a = (6000.0, 50000.0)
+    b.optimiser.termination.period = 10
+    b.orekit.jvm_max_heap = None
+    assert config.diff_settings(a, b) == [
+        ("simulation.duration", 1209600.0, 3600.0),
+        ("orekit.jvm_max_heap", "2048m", None),
+        ("optimiser.bounds.a", (5000.0, 50000.0), (6000.0, 50000.0)),
+        ("optimiser.termination.period", 30, 10),
+        ("results.theta", 0.5, 2.0),
+    ]
+    # the other direction gives the same keys with the values swapped
+    assert config.diff_settings(b, a) == [
+        (key, new, old) for key, old, new in config.diff_settings(a, b)]
+
+
+def test_flat_settings_has_every_key_once():
+    flat = config.flat_settings(config.settings)
+    assert flat["optimiser.reference_directions.method"] == "energy"
+    assert flat["optimiser.bounds.s"] == (3, 10)
+    assert "source" not in flat
+    assert len(flat) == len(set(flat))
+    assert list(flat)[0] == "simulation.step_size"
+
+
+def test_format_differences():
+    date = datetime.datetime(2021, 1, 1, tzinfo=datetime.timezone.utc)
+    lines = config.format_differences(
+        [("simulation.initial_date", date, date + datetime.timedelta(1)),
+         ("orekit.jvm_max_heap", "2048m", None)], "in the run", "in the file")
+    assert lines == [
+        "simulation.initial_date: 2021-01-01T00:00:00+00:00 in the run, "
+        "2021-01-02T00:00:00+00:00 in the file",
+        "orekit.jvm_max_heap: '2048m' in the run, None in the file"]
+
+
+# conftest.shared_settings_restored(), which the autouse fixture
+# _restore_shared_settings runs around every test
+def test_shared_settings_are_restored(tmp_path):
+    from conftest import shared_settings_restored
+    before = config.settings.model_copy(deep=True)
+    flattening = config.settings.moon.flattening
+    with shared_settings_restored():
+        config.load(changed(tmp_path, ("simulation", "points"),
+                            config.settings.simulation.points + 7))
+        assert config.settings.source != before.source
+        # a value set directly in a section is put back too
+        config.settings.moon.flattening = flattening + 0.5
+    assert config.diff_settings(before, config.settings) == []
+    assert config.settings.source == before.source
+    assert config.settings.moon.flattening == flattening
+
+
+# ---------------------------------------------------------------------------
+# simulation.duration and constraints.max_coverage_gap
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("duration", [900.0, 1799.9])
+def test_duration_must_be_at_least_two_steps(tmp_path, duration):
+    with pytest.raises(ValidationError, match="2 \\* step_size"):
+        config.read_settings(changed(tmp_path, ("simulation", "duration"),
+                                     duration))
+
+
+@pytest.mark.parametrize("duration", [1800.0, 2419200.0])
+def test_duration_of_two_steps_or_more_is_accepted(tmp_path, duration):
+    # 2419200.0 is 28 days, the value that config.yaml suggests
+    s = config.read_settings(changed(tmp_path, ("simulation", "duration"),
+                                     duration))
+    assert s.simulation.duration == duration
+
+
+def test_duration_is_checked_on_assignment():
+    # on a private copy: pydantic runs the check after it has set the
+    # value, so a refused value stays in the object
+    s = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    with pytest.raises(ValidationError, match="2 \\* step_size"):
+        s.simulation.duration = 1.5 * s.simulation.step_size
+
+
+def test_config_yaml_documents_duration_and_coverage_gap():
+    text = open(config.DEFAULT_CONFIG_FILE, encoding="utf-8").read()
+    assert "2419200.0" in text and "28 days" in text
+    assert "2 * step_size" in text
+    assert "max_coverage_gap: null" in text
+    assert "problem definition" in text
+    readme = open(os.path.join(REPO, "README"), encoding="utf-8").read()
+    assert "Coverage gaps" in readme and "max_coverage_gap" in readme
+    assert "2419200.0" in readme and "simulation.duration" in readme
+    assert "Every design is simulated" in readme
+
+
+def test_coverage_gap_is_null_by_default():
+    s = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    assert s.constraints.max_coverage_gap is None
+
+
+def test_settings_without_coverage_gap_read_as_null(tmp_path):
+    # a settings.yaml stored before max_coverage_gap was added has no
+    # such key
+    data = copy.deepcopy(default_data())
+    del data["constraints"]["max_coverage_gap"]
+    s = config.read_settings(write(tmp_path, data))
+    assert s.constraints.max_coverage_gap is None
+
+
+@pytest.mark.parametrize("value", [0.0, 0.01, 0.5, 0.999])
+def test_coverage_gap_fraction_is_accepted(tmp_path, value):
+    s = config.read_settings(changed(
+        tmp_path, ("constraints", "max_coverage_gap"), value))
+    assert s.constraints.max_coverage_gap == value
+
+
+@pytest.mark.parametrize("value", [-0.01, 1.0, 2.0, "some"])
+def test_bad_coverage_gap_is_an_error(tmp_path, value):
+    with pytest.raises(ValidationError, match="max_coverage_gap"):
+        config.read_settings(changed(
+            tmp_path, ("constraints", "max_coverage_gap"), value))
+
+
+@pytest.mark.parametrize("value", [None, 0.0, 0.1 + 0.2])
+def test_coverage_gap_is_stored_with_the_run(tmp_path, value):
+    s = config.read_settings(changed(
+        tmp_path, ("constraints", "max_coverage_gap"), value))
+    path = config.dump_settings(s, str(tmp_path / "stored.yaml"))
+    again = config.read_settings(path)
+    assert again.constraints.max_coverage_gap == value
+    assert config.diff_settings(s, again) == []
+
+
+# ---------------------------------------------------------------------------
+# constraints.max_satellites: null is no limit
+# ---------------------------------------------------------------------------
+def test_satellite_limit_is_optional(tmp_path):
+    data = copy.deepcopy(default_data())
+    data["constraints"]["max_satellites"] = 60
+    assert config.read_settings(
+        write(tmp_path, data)).constraints.max_satellites == 60
+    data["constraints"]["max_satellites"] = None
+    assert config.read_settings(
+        write(tmp_path, data)).constraints.max_satellites is None
+    # a stored settings file of a run without the key has no limit
+    del data["constraints"]["max_satellites"]
+    assert config.read_settings(
+        write(tmp_path, data)).constraints.max_satellites is None
+
+
+@pytest.mark.parametrize("value", [0, -4, 2.5])
+def test_satellite_limit_must_be_a_positive_whole_number(tmp_path, value):
+    data = copy.deepcopy(default_data())
+    data["constraints"]["max_satellites"] = value
+    with pytest.raises(ValidationError, match="max_satellites"):
+        config.read_settings(write(tmp_path, data))

@@ -58,13 +58,33 @@ From the repository folder:
 	--resume FILE          continue from a saved generation file
 	                       (for example generations/evolution_120.npy)
 	--generations-dir DIR  folder for the saved generations
-	                       (default: optimiser.generations_dir, made if it
-	                       does not exist)
-	--cpus N               number of worker processes (default: parallel.cpus)
+	                       (default: optimiser.generations_dir, or with
+	                       --resume the folder of FILE; made if it does
+	                       not exist)
+	--cpus N               number of worker processes (default: parallel.cpus,
+	                       of the stored settings with --resume)
 
 Each worker runs its own JVM; the heap of each JVM is limited by
 orekit.jvm_max_heap. One file evolution_N.npy is saved per generation. Stop
 the run with Ctrl+C at any time and continue later with --resume.
+
+Each evaluated design also adds one JSON line to
+<generations dir>/evaluations.jsonl. The line has the session of main.py
+that wrote it, the generation number, the design vector, the outcome (OK,
+PARTIAL, PROPAGATION_FAILED or BUG), a short reason, the four objectives and the raw measurements:
+the fraction of DOP samples with a coverage gap, the GDOP and HDOP
+statistics of the covered samples, the delta v of each satellite, and the
+smallest and largest radius of each satellite. NaN is written as null.
+With constraints.max_coverage_gap null, the objectives and constraints that
+the optimiser gets are the same as before (evaluation.encode; see
+"Coverage gaps").
+
+A Python error in the simulation of a design is a bug in the program, not
+a failed design. The run then stops with EvaluationBugError and the
+traceback, before it saves that generation. Correct the error and continue
+with --resume from the last saved generation; that generation is then
+evaluated again, and its new records have a new session. A Java (Orekit) error or a crash into the Moon is a
+failed design and gets the penalty, as before.
 
 Set parallel.cpus (or --cpus) to the number of physical CPU cores. Hardware
 threads beyond that give no gain: on an 8 core, 16 thread CPU, 8, 16 and 24
@@ -72,10 +92,21 @@ workers simulated the same number of designs per minute.
 
 What each design costs
 ----------------------
-- A design with more than constraints.max_satellites satellites is not
-  simulated: it violates that constraint whatever the simulation gives. It
-  gets the penalty for GDOP, HDOP and delta v and its true number of
-  satellites; only its constraint g1 is violated (see main.py).
+- Every design is simulated, whatever its number of satellites. (Earlier
+  runs did not simulate a design with more than 60 satellites and gave it
+  the penalty.) constraints.max_satellites is null by default: there is no
+  limit, and a design with many satellites can be feasible. The number of
+  satellites is still the 4th objective, so the optimiser prefers fewer.
+  With a number, for example 60, a larger design violates constraint
+  g1 = satellites - max_satellites, but it has its real GDOP, HDOP and
+  delta v. A large design is the slowest to simulate, so the workers get
+  the designs with the most satellites first (main.simulation_order).
+- The simulated time of each design is simulation.duration, in seconds
+  (14 days = 1209600.0; for 28 days, about one sidereal month, use
+  2419200.0). The DOP sample times are 0, step_size, ... below duration,
+  the propagation chunks and the delta v windows follow from them, and the
+  cost of a design grows linearly with the duration. duration must be at
+  least 2 * step_size.
 - Each satellite is propagated one day at a time (all the satellites go
   through a day before the next day starts), so a crash into the Moon stops
   the design early. The states at the 900 s sample times come from the
@@ -93,6 +124,11 @@ What each design costs
   seconds to events.eclipse_threshold (the Orekit defaults, 60 s and
   1e-7 s, used half of the time).
 - The DOP uses matrix products over all the surface points (dop.py).
+- analysis.constellationAnalysis has three steps. orekit_tracks.py makes
+  the Orekit propagators (build_tracks). simulation.py moves them through
+  the sample dates (propagate_constellation) and calculates the
+  objectives and the raw measurements (measure). simulation.py uses only numpy, so its tests use
+  scripted tracks (tests/fakes/fake_tracks.py) and do not need Orekit.
 
 Settings
 --------
@@ -105,19 +141,78 @@ file is relative to the folder of the file.
 To use another settings file, copy config.yaml, change it, and give it with
 --config FILE (main.py and dataPrep.py), or set the environment variable
 LUNARGNSS_CONFIG to its path. The worker processes read the same file.
-The settings are not saved in the generation files, so resume a run with
-the settings file that started it.
+
+Coverage gaps
+-------------
+A DOP sample (one time and one surface point) without a GDOP or an HDOP
+value is a coverage gap: fewer than four satellites are visible there, or
+the geometry is singular. constraints.max_coverage_gap
+sets how gaps count:
+- null (the default): each gap sample counts as the penalty
+  (constraints.penalty) in the 3 sigma GDOP and HDOP, so one gap makes the
+  design infeasible. Together with constraints.max_satellites: 60, this is
+  the problem definition of the earlier runs, and the results are the same
+  bit for bit.
+- a fraction from 0 to below 1, for example 0.01: the GDOP and HDOP
+  objectives are mean + 3 std over the covered samples only, at most the
+  penalty (the penalty if no sample is covered), and a last
+  constraint g5 = gap fraction - max_coverage_gap is added. A failed
+  design counts as all gaps. A design without gaps has the same objectives in both modes
+  (unless its 3 sigma DOP is above the penalty). Near the edge of the
+  coverage, the covered mean + 3 std is often large, because the geometry
+  at some covered samples is nearly singular.
+This changes the problem, so do not change it in a run: --resume uses the
+setting stored with the run. evaluation.encode makes both forms from the
+same raw measurements, so the records in evaluations.jsonl of a run with
+one setting can be scored offline with the other. Each record has the
+session of main.py that wrote it (a start time and a process number), so
+the records of a generation that was evaluated again (after --resume) can
+be told apart; keep the last session of each generation.
+
+Settings stored with the run
+----------------------------
+A new run writes its settings to <generations dir>/settings.yaml before the
+first generation (config.dump_settings): the checked values, with absolute
+paths, the key schema_version and the source file as a comment. The worker
+processes then read that file, so a change to config.yaml during the run
+has no effect on it. If the folder already has a settings.yaml with other
+values, main.py stops with SettingsMismatchError and does not mix the two
+runs; with the same values, the file is kept. A new run also stops
+(RunExistsError) if the folder already has saved generations
+(evolution_N.npy): use --resume to continue that run, or another
+--generations-dir.
+
+main.py --resume FILE uses the settings.yaml in the folder of FILE, not
+config.yaml. It prints each key that differs from config.yaml (or from the
+--config file) and continues with the stored values. If the run continues
+in another folder (--generations-dir), the stored settings are written
+there too, with optimiser.generations_dir set to the new folder. A run
+from before the settings were stored has no settings.yaml: main.py then
+gives a warning and uses the current settings. A resumed run must have the
+same number of constraints as the settings give (3, plus 1 if
+constraints.max_satellites is a number, plus 1 if
+constraints.max_coverage_gap is a fraction); if not, main.py stops before it simulates
+a design.
+
+dataPrep.py takes the constraint limits (constraints.max_gdop, max_hdop,
+max_satellites) from the settings.yaml of the generations folder, so that
+they are the limits of the run. --config FILE gives the limits of that
+file instead. The results section (max_dv, weights, theta) always comes
+from the current settings file.
 
 Prepare the results
 -------------------
 	$ uv run python dataPrep.py [--config FILE] [--generations-dir DIR] [--first N] [--last N] [--output FILE]
 
 This loads generations N = results.first_generation (6) up to the last saved
-one, keeps the designs within the limits of the settings file
-(constraints.max_gdop, constraints.max_hdop, results.max_dv,
-constraints.max_satellites), removes duplicates, normalises the objectives
-once over all the kept designs and adds the PBI decomposition value
-"Decomp" with results.weights and results.theta (lower is better). The
+one, keeps the designs within the constraint limits of the run
+(constraints.max_gdop, constraints.max_hdop, constraints.max_satellites
+if it is not null, from settings.yaml in the generations folder, else from the settings file;
+see above) and within results.max_dv, removes duplicates, normalises the
+objectives once over all the kept designs and adds the PBI decomposition
+value "Decomp" with results.weights and results.theta (lower is better).
+The whole results section (max_dv, weights, theta) comes from the current
+settings file (config.yaml or --config FILE), not from the run. The
 default output is results.output (results/results.csv).
 
 Station-keeping delta v
@@ -156,4 +251,12 @@ so they do not need a JVM. The tests that check the real data files of the
 repository (for example data/grgm1200a_deg10.gfc) are not part of the
 default run. To run them:
 	$ uv run pytest -m shipped_data
+The tests that need the real Orekit and a JVM (marker "orekit") are not
+part of the default run either. To run them:
+	$ uv run pytest -m orekit
+tests/test_golden.py compares the results of the simulation (with the fake
+Orekit) and of the optimiser problem bit for bit with the values in
+tests/golden/golden.json. Make that file again only on purpose, when a
+change of the results is correct and intended:
+	$ uv run python tests/golden/make_golden.py
 The pytest settings are in pyproject.toml ([tool.pytest.ini_options]).

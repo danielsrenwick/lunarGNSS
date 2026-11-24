@@ -12,6 +12,16 @@
 #      designs, and then calculates the decomposition value of each design
 #   3. main() writes the table to a csv file
 #
+# The constraints section (constraints.max_gdop, max_hdop and
+# max_satellites) used in step 2 comes from the settings stored with the
+# run (settings.yaml in the generations folder, written by main.py), so
+# that these are the limits that the optimiser used. --config FILE, or a
+# folder without settings.yaml, gives the limits of that settings file
+# instead. The whole results section (results.max_dv, results.weights and
+# results.theta) always comes from the current settings file (config.yaml
+# or --config FILE): these are choices of the post-processing, not of the
+# run, so a change to them in config.yaml takes effect.
+#
 # This script does not import main.py at import time. When numpy unpickles
 # a generation file, pickle imports main.py (for the iterationProblem class)
 # and pymoo by itself. main.py does not start a JVM when it is imported.
@@ -169,18 +179,56 @@ def pbi_decomposition(theta):
     return PBI(theta=theta, eps=0.0)
 
 
-def filter_designs(df):
-    """Keeps only the designs within the limits of the settings file.
+def design_limits(source_settings, results_settings=None):
+    """Returns the limits of filter_designs() from Settings objects.
+
+    The keys are the keyword arguments of filter_designs(). The GDoP, HDoP
+    and satellite limits come from the constraints section of
+    source_settings (the settings of the run, see limit_settings()). The
+    dV limit is results.max_dv of results_settings (default:
+    source_settings), which is deliberately tighter than the optimiser
+    constraint constraints.max_dv; main() passes the current settings, so
+    that the whole results section comes from one file.
+    """
+    if results_settings is None:
+        results_settings = source_settings
+    return {
+        "max_gdop": source_settings.constraints.max_gdop,
+        "max_hdop": source_settings.constraints.max_hdop,
+        "max_dv": results_settings.results.max_dv,
+        "max_satellites": source_settings.constraints.max_satellites,
+    }
+
+
+# default of max_satellites in filter_designs(): read the limit from the
+# settings file. None itself means "no limit"
+FROM_SETTINGS = object()
+
+
+def filter_designs(df, max_gdop=None, max_hdop=None, max_dv=None,
+                   max_satellites=FROM_SETTINGS):
+    """Keeps only the designs within the given limits.
 
     The limits include both ends. Designs whose simulation failed (penalty
-    values or NaN) are removed here. The dV limit (settings.results.max_dv) is
-    deliberately tighter than the optimiser constraint
-    (settings.constraints.max_dv).
+    values or NaN) are removed here. The callers get the limits from
+    design_limits(); each limit that is None is read from the settings file
+    here, for old callers only. For max_satellites, None means no limit,
+    and only the default FROM_SETTINGS reads the settings file.
     """
-    keep = (df['GDoP'].between(0, settings.constraints.max_gdop)
-            & df['HDoP'].between(0, settings.constraints.max_hdop)
-            & df['dV'].between(0, settings.results.max_dv)
-            & df['T'].between(0, settings.constraints.max_satellites))
+    if max_gdop is None:
+        max_gdop = settings.constraints.max_gdop
+    if max_hdop is None:
+        max_hdop = settings.constraints.max_hdop
+    if max_dv is None:
+        max_dv = settings.results.max_dv
+    if max_satellites is FROM_SETTINGS:
+        max_satellites = settings.constraints.max_satellites
+    keep = (df['GDoP'].between(0, max_gdop)
+            & df['HDoP'].between(0, max_hdop)
+            & df['dV'].between(0, max_dv))
+    # max_satellites None: no limit on the number of satellites
+    if max_satellites is not None:
+        keep &= df['T'].between(0, max_satellites)
     return df[keep]
 
 
@@ -197,11 +245,13 @@ def normalise(F):
     return F / scale
 
 
-def build_results(df, weights=None, theta=None):
+def build_results(df, weights=None, theta=None, limits=None):
     """Filters the designs, removes duplicates and adds the 'Decomp' column.
 
     weights and theta default to results.weights and results.theta of the
-    settings file.
+    settings file, and limits (the keyword arguments of filter_designs(),
+    see design_limits()) to the limits of the settings file. main() passes
+    all three.
 
     The objectives are normalised ONCE over all the designs that are kept,
     from every generation together. Before, each generation was normalised
@@ -217,7 +267,7 @@ def build_results(df, weights=None, theta=None):
     if theta is None:
         theta = settings.results.theta
     # keeps only the constellation designs within the desired ranges
-    results = filter_designs(df)
+    results = filter_designs(df, **(limits or {}))
     # removes any duplicates from the data (the same design is often kept
     # by the optimiser for many generations)
     results = results.drop_duplicates(subset=X_COLUMNS + F_COLUMNS)
@@ -233,6 +283,23 @@ def build_results(df, weights=None, theta=None):
     else:
         results['Decomp'] = pd.Series(dtype=float)
     return results
+
+
+def limit_settings(generations_dir, config_option=None):
+    """Returns the Settings object that gives the constraint limits of
+    build_results() (see design_limits()).
+
+    These are the settings stored with the run (settings.yaml in
+    generations_dir, see main.store_settings), if the folder has them and
+    config_option (the --config option) is None. Else they are the
+    current settings.
+    """
+    path = os.path.join(generations_dir, config.RUN_SETTINGS_FILE)
+    if config_option is None and os.path.exists(path):
+        print("Constraint limits from the settings stored with the run: %s"
+              % path)
+        return config.read_settings(path)
+    return settings
 
 
 def main(argv=None):
@@ -266,7 +333,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     designs = load_generations(args.generations_dir, args.first, args.last)
-    results = build_results(designs)
+    # the settings are read once here and passed down. The constraint
+    # limits come from the settings stored with the run, unless --config
+    # gives a file; the results section (max_dv, weights, theta) comes
+    # from the current settings file
+    results = build_results(designs, settings.results.weights,
+                            settings.results.theta,
+                            design_limits(limit_settings(
+                                args.generations_dir, known.config),
+                                settings))
 
     # saves the results table to a csv file
     out_dir = os.path.dirname(os.path.abspath(args.output))

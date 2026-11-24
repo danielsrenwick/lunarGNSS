@@ -111,157 +111,6 @@ def test_samples_at_step_size_from_initial_date(world, monkeypatch):
     assert targets == [expected[-1]] * N_SATS
 
 
-def chunk_targets(world):
-    """(satellite index, target seconds) of every NumericalPropagator call."""
-    props = world.instances("NumericalPropagator")
-    start = world.instances("KeplerianOrbit")[0].date.seconds
-    order = []
-    for call in world.calls:
-        if call.name == "NumericalPropagator.propagate":
-            order.append(round(call.args[0].seconds - start, 6))
-    return props, order
-
-
-def test_propagation_is_date_major_in_chunks(world, monkeypatch):
-    monkeypatch.setattr(config.settings.simulation, "propagation_chunk_samples", 8)
-    record = []
-
-    def hook(propagator, date):
-        record.append(propagator)
-        state = propagator.getInitialState()
-        dt = date.durationFrom(state.getDate())
-        return SpacecraftState(state.getOrbit().shiftedBy(dt))
-
-    world.propagate_hook = hook
-    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result[3] == N_SATS
-    props, targets = chunk_targets(world)
-    # 24 samples in chunks of 8: every satellite goes to the last date of
-    # chunk 1 before any satellite starts chunk 2
-    ends = [7 * STEP, 15 * STEP, 23 * STEP]
-    assert targets == [t for t in ends for _ in range(N_SATS)]
-    reads = world.calls_to("Ephemeris.propagate")
-    assert len(reads) == 24 * N_SATS
-
-
-def test_chunked_states_equal_unchunked_states(world, monkeypatch):
-    # the states at the sample dates do not depend on the chunk length
-    def states(chunk):
-        moon_ = analysis.moon()
-        from org.orekit.time import AbsoluteDate, TimeScalesFactory
-        from constellation import constellation
-        from propagator import satellite
-        date = AbsoluteDate(2021, 1, 1, 23, 30, 0.0,
-                            TimeScalesFactory.getUTC())
-        c = constellation(DESIGN, moon_, date)
-        sats = [satellite(o, moon_, 250.0, object()) for o in c.initialOrbit]
-        dates = [date.shiftedBy(t) for t in np.arange(0.0, 6 * 3600.0, STEP)]
-        return analysis.propagateConstellation(
-            sats, dates, moon_.inertialFrame, moon_.bodyFrame,
-            moon_.eqRadius, chunk)
-
-    analysis.orekit_setup.init_orekit()
-    one = states(1000)
-    small = states(5)
-    assert not one.failed and not small.failed
-    np.testing.assert_allclose(small.inertialPos, one.inertialPos, rtol=1e-12)
-    np.testing.assert_allclose(small.inertialVel, one.inertialVel, rtol=1e-12)
-    np.testing.assert_allclose(small.bodyPos, one.bodyPos, rtol=1e-12)
-
-
-def test_crash_stops_the_design_early(world, monkeypatch):
-    # satellite 2 goes below the surface in the first chunk: no satellite
-    # after it in that chunk and no later chunk is propagated
-    monkeypatch.setattr(config.settings.simulation, "propagation_chunk_samples", 8)
-    props = []
-
-    def hook(propagator, date):
-        if propagator not in props:
-            props.append(propagator)
-        state = propagator.getInitialState()
-        dt = date.durationFrom(state.getDate())
-        orbit = state.getOrbit().shiftedBy(dt)
-        if props.index(propagator) == 2 and dt > 3600.0:
-            orbit.a = 1000.0e3
-            orbit.e = 0.0
-        return SpacecraftState(orbit)
-
-    world.propagate_hook = hook
-    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.settings.constraints.penalty] * 4
-    _, targets = chunk_targets(world)
-    assert targets == [7 * STEP] * 3
-
-
-def test_crash_detector_stop_gives_penalty(world, monkeypatch):
-    # a propagation that ends before its target was stopped by the crash
-    # detector (see orekit_setup.make_crash_detector)
-    monkeypatch.setattr(config.settings.simulation, "propagation_chunk_samples", 8)
-
-    def hook(propagator, date):
-        state = propagator.getInitialState()
-        dt = date.durationFrom(state.getDate())
-        return SpacecraftState(state.getOrbit().shiftedBy(dt - 60.0))
-
-    world.propagate_hook = hook
-    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.settings.constraints.penalty] * 4
-    # the first satellite stopped, so nothing else was propagated
-    _, targets = chunk_targets(world)
-    assert targets == [7 * STEP]
-    assert world.calls_to("Ephemeris.propagate") == []
-
-
-def test_crash_detector_reason():
-    class Date(object):
-        def __init__(self, t):
-            self.t = t
-
-        def durationFrom(self, other):
-            return self.t - other.t
-
-    class State(object):
-        def getDate(self):
-            return Date(5.0)
-
-    class Propagator(object):
-        def propagate(self, date):
-            return State()
-
-    class Sat(object):
-        propagator = Propagator()
-
-    states = analysis.propagateConstellation([Sat()], [Date(0.0), Date(10.0)],
-                                             None, None, 1.0)
-    assert states.failed is True
-    assert "satellite 0 went below the lunar surface" in states.reason
-
-
-def test_body_rotations_from_static_transforms(world):
-    analysis.orekit_setup.init_orekit()
-    angle = {}
-
-    def rotate(pv, source, target, date):
-        a = 0.1 * angle.setdefault(date, len(angle) + 1)
-        c, s = math.cos(a), math.sin(a)
-        p = pv.getPosition()
-        return PVCoordinates(Vector3D(c * p.x - s * p.y, s * p.x + c * p.y,
-                                      p.z), pv.getVelocity())
-
-    world.frame_transform_hook = rotate
-    moon_ = analysis.moon()
-    from org.orekit.time import AbsoluteDate
-    dates = [AbsoluteDate(seconds=t) for t in (0.0, 900.0, 1800.0)]
-    R = analysis.bodyRotations(moon_.inertialFrame, moon_.bodyFrame, dates)
-    assert R.shape == (3, 3, 3)
-    for k in range(3):
-        a = 0.1 * (k + 1)
-        expected = [[math.cos(a), -math.sin(a), 0.0],
-                    [math.sin(a), math.cos(a), 0.0], [0.0, 0.0, 1.0]]
-        np.testing.assert_allclose(R[k], expected, atol=1e-15)
-    assert len(world.calls_to("Frame.getStaticTransformTo")) == 3
-
-
 def test_elevation_mask_changes_visibility(world, monkeypatch):
     calls = record_compute_dop(monkeypatch)
 
@@ -320,60 +169,11 @@ def test_penalty_on_propagation_error(world):
     assert result == [config.settings.constraints.penalty] * 4
 
 
-def test_penalty_on_late_propagation_error_of_one_satellite(world):
-    props = []
-
-    def hook(propagator, date):
-        if propagator not in props:
-            props.append(propagator)
-        state = propagator.getInitialState()
-        dt = date.durationFrom(state.getDate())
-        if props.index(propagator) == 5 and dt > 3 * 3600.0:
-            raise JException("step size too small")
-        return SpacecraftState(state.getOrbit().shiftedBy(dt))
-
-    world.propagate_hook = hook
-    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.settings.constraints.penalty] * 4
-
-
 def test_penalty_on_crash_below_surface(world):
     # semi-major axis 1500 km is inside the Moon (radius 1737.4 km)
     design = [1500.0, 0.0, 30.0, 0.0, 3, 3, 0.0]
     result = analysis.constellationAnalysis(design, STEP, POINTS)
     assert result == [config.settings.constraints.penalty] * 4
-
-
-def test_penalty_on_crash_during_run(world):
-    # periapsis 2000 km at the start; the fake drops the orbit after 3 h
-    def hook(propagator, date):
-        state = propagator.getInitialState()
-        dt = date.durationFrom(state.getDate())
-        orbit = state.getOrbit().shiftedBy(dt)
-        if dt > 3 * 3600.0:
-            orbit.a = 1000.0e3
-            orbit.e = 0.0
-        return SpacecraftState(orbit)
-
-    world.propagate_hook = hook
-    result = analysis.constellationAnalysis(
-        [2000.0, 0.0, 30.0, 0.0, 3, 3, 0.0], STEP, POINTS)
-    assert result == [config.settings.constraints.penalty] * 4
-
-
-def test_failure_flag_is_explicit():
-    """propagateConstellation() reports failure with a flag (M6)."""
-
-    class BadPropagator:
-        def propagate(self, date):
-            raise RuntimeError("boom")
-
-    class Sat:
-        propagator = BadPropagator()
-
-    states = analysis.propagateConstellation([Sat()], [0.0], None, None, 1.0)
-    assert states.failed is True
-    assert "boom" in states.reason
 
 
 def test_dv_is_zero_for_unperturbed_two_body_orbits(world, monkeypatch):
@@ -486,8 +286,9 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
     pos, vel = circular_states(times, a, inc, raan, mu)
     period = 2 * math.pi * math.sqrt(a**3 / mu)
 
-    result = analysis.stationKeepingDv(times, pos[:, None], vel[:, None],
-                                       np.array([period]), mu)
+    result = dv.station_keeping_dv(
+        times, pos[:, None], vel[:, None], np.array([period]), mu,
+        config.settings.delta_v.window_max_fraction)
     expected = expected_raan_drift_dv(mu, a, inc, shift)
     assert result[0] == pytest.approx(expected, rel=1e-4)
 
@@ -508,8 +309,9 @@ def test_station_keeping_dv_ignores_short_period_oscillation():
     inc = math.radians(50.0) + 0.01 * np.sin(phase)
     pos, vel = circular_states(times, radius, inc, 0.0, mu)
 
-    result = analysis.stationKeepingDv(times, pos[:, None], vel[:, None],
-                                       np.array([period]), mu)
+    result = dv.station_keeping_dv(
+        times, pos[:, None], vel[:, None], np.array([period]), mu,
+        config.settings.delta_v.window_max_fraction)
     assert result[0] == pytest.approx(0.0, abs=1e-9)
 
     # check that the test can see the difference: the osculating elements
@@ -520,7 +322,7 @@ def test_station_keeping_dv_ignores_short_period_oscillation():
 
 
 def test_station_keeping_dv_uses_mean_elements_per_satellite():
-    """stationKeepingDv() with synthetic circular orbits of two satellites."""
+    """station_keeping_dv() with synthetic circular orbits of two satellites."""
     mu = 4.9e12
     a = np.array([6.0e6, 7.0e6])
     periods = 2 * np.pi * np.sqrt(a**3 / mu)
@@ -535,7 +337,8 @@ def test_station_keeping_dv_uses_mean_elements_per_satellite():
         vel[:, j, 0] = -a[j] * n[j] * np.sin(angle)
         vel[:, j, 1] = a[j] * n[j] * np.cos(angle)
 
-    result = analysis.stationKeepingDv(times, pos, vel, periods, mu)
+    result = dv.station_keeping_dv(times, pos, vel, periods, mu,
+                                   config.settings.delta_v.window_max_fraction)
     assert result.shape == (2, )
     np.testing.assert_allclose(result, 0.0, atol=1e-9)
 
@@ -609,3 +412,219 @@ def test_orekit_13_state_has_no_element_getters(world):
         assert not hasattr(State, name)
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     assert result[3] == N_SATS
+
+
+# ---------------------------------------------------------------------------
+# explicit parameters: the kernels get the settings as arguments, and
+# constellationAnalysis() reads the settings once and passes them down
+# ---------------------------------------------------------------------------
+def test_constellation_analysis_passes_the_settings_down(world, monkeypatch):
+    # each value comes from the settings, once, and reaches the step that
+    # uses it as an argument: build_tracks -> propagate_constellation ->
+    # measure
+    import orekit_tracks
+    import simulation
+    s = config.settings
+    monkeypatch.setattr(s.simulation, "propagation_chunk_samples", 5)
+    monkeypatch.setattr(s.simulation, "min_elevation_deg", 7.5)
+    monkeypatch.setattr(s.constraints, "penalty", 2.5e6)
+    monkeypatch.setattr(s.delta_v, "window_max_fraction", 0.3)
+    monkeypatch.setattr(s.moon, "flattening", 0.0015)
+    monkeypatch.setattr(s.satellite, "mass", 321.0)
+    monkeypatch.setattr(s.satellite, "srp_area", 2.5)
+    monkeypatch.setattr(s.satellite, "srp_cr", 1.4)
+    seen = {}
+
+    def spy(module, name):
+        function = getattr(module, name)
+
+        def wrapper(*args, **kwargs):
+            seen.setdefault(name, []).append((args, kwargs))
+            return function(*args, **kwargs)
+        monkeypatch.setattr(module, name, wrapper)
+
+    spy(analysis, "moon")
+    spy(orekit_tracks, "build_tracks")
+    spy(orekit_tracks, "satellite")
+    spy(simulation, "propagate_constellation")
+    spy(simulation, "measure")
+    init_calls, gravity_calls = [], []
+    init, gravity = (analysis.orekit_setup.init_orekit,
+                     analysis.orekit_setup.moon_gravity_provider)
+    monkeypatch.setattr(
+        analysis.orekit_setup, "init_orekit",
+        lambda *a, **k: (init_calls.append((a, k)), init(*a, **k))[1])
+    monkeypatch.setattr(
+        analysis.orekit_setup, "moon_gravity_provider",
+        lambda *a, **k: (gravity_calls.append((a, k)), gravity(*a, **k))[1])
+
+    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+    assert result[3] == N_SATS
+
+    assert init_calls[0] == ((s.orekit.jvm_max_heap, ), {
+        "data_file": s.orekit.data_file,
+        "gravity_dir": s.gravity.data_dir,
+        "file_pattern": s.gravity.file_pattern})
+    # the only other call is the guard in moon_gravity_provider(), which
+    # finds Orekit started and reads no setting
+    assert init_calls[1:] == [((), {})]
+    assert gravity_calls == [((s.gravity.degree, s.gravity.order,
+                               s.gravity.file_pattern), {})]
+    assert seen["moon"] == [((0.0015, ), {})]
+
+    (args, kwargs), = seen["build_tracks"]
+    Moon = args[1]
+    assert len(args[0]) == N_SATS and args[4] == 321.0
+    np.testing.assert_array_equal(
+        args[3], np.arange(0.0, s.simulation.duration, STEP))
+    assert kwargs == {"integrator": s.integrator, "srpArea": 2.5,
+                      "srpCr": 1.4, "events": s.events}
+    assert len(seen["satellite"]) == N_SATS
+
+    (args, kwargs), = seen["propagate_constellation"]
+    assert args[1] == len(args[2].dates) == 24
+    assert args[3] == float(Moon.eqRadius) and args[4] == 5
+
+    (args, kwargs), = seen["measure"]
+    assert args[3] is Moon and args[4] == Moon.mu and args[5] == N_SATS
+    np.testing.assert_array_equal(args[1], [12000.0e3] * N_SATS)
+    assert kwargs == {"min_elevation": math.radians(7.5),
+                      "penalty": 2.5e6, "max_fraction": 0.3}
+
+
+def test_failed_propagation_is_not_scored(world, monkeypatch):
+    import simulation
+    monkeypatch.setattr(config.settings.constraints, "penalty", 9.0e5)
+    monkeypatch.setattr(simulation, "measure", lambda *a, **k: pytest.fail(
+        "measure() was called for a failed propagation"))
+    world.propagate_error = JException("integration failed")
+    assert analysis.constellationAnalysis(DESIGN, STEP, POINTS) == [9.0e5] * 4
+
+
+def test_design_evaluation_records_a_failed_propagation(world):
+    import evaluation
+    world.propagate_error = JException("integration failed")
+    result = analysis.designEvaluation(DESIGN, STEP, POINTS)
+    assert result.outcome == evaluation.Outcome.PROPAGATION_FAILED
+    assert result.reason == "orekit_error" and result.t == N_SATS
+    assert result.message == "JException: integration failed"
+    # the first satellite failed in the first chunk
+    assert (result.failed_sat, result.completed_fraction) == (0, 0.0)
+    assert result.fail_index >= 0
+    assert len(result.min_radius) == N_SATS
+
+
+def test_design_evaluation_records_a_completed_design(world):
+    import evaluation
+    result = analysis.designEvaluation(DESIGN, STEP, POINTS)
+    assert result.outcome in (evaluation.Outcome.OK,
+                              evaluation.Outcome.PARTIAL)
+    assert result.t == N_SATS and len(result.dv) == N_SATS
+    assert evaluation.legacy_values(
+        result, config.settings.constraints.penalty) == (
+            analysis.constellationAnalysis(DESIGN, STEP, POINTS))
+    # the Kepler orbits of the fake (a = 12000 km, e = 0.05) stay between
+    # the periapsis and the apoapsis radius
+    low, high = np.array(result.min_radius), np.array(result.max_radius)
+    assert np.all(low >= 12000.0e3 * 0.95 * (1 - 1e-12))
+    assert np.all(high <= 12000.0e3 * 1.05 * (1 + 1e-12))
+    assert np.all(low < high)
+    assert result.completed_fraction == 1.0
+
+
+def test_a_python_error_in_the_simulation_is_not_caught(world, monkeypatch):
+    # main.analyses() records it as a BUG; analysis does not hide it
+    def broken(*args, **kwargs):
+        raise TypeError("synthetic bug")
+
+    monkeypatch.setattr(analysis.orekit_tracks, "bodyRotations", broken)
+    with pytest.raises(TypeError, match="synthetic bug"):
+        analysis.designEvaluation(DESIGN, STEP, POINTS)
+
+
+def test_only_constellation_analysis_reads_the_settings(world, monkeypatch):
+    # the same design gives the same result when the modules below
+    # analysis.py cannot read the settings at all
+    import moon as moon_module
+    import propagator
+    from fakes.no_settings import forbid_settings
+    expected = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+    analysis.orekit_setup.reset()
+    forbid_settings(monkeypatch, analysis.orekit_setup, propagator,
+                    moon_module)
+    assert analysis.constellationAnalysis(DESIGN, STEP, POINTS) == expected
+
+
+def test_a_non_default_duration_flows_through_the_whole_calculation(
+        world, monkeypatch):
+    # simulation.duration (seconds) sets the sample times, and so the
+    # propagation chunks, the DOP samples and the delta v windows. 9450 s
+    # with 900 s steps gives the 11 samples 0, 900, ..., 9000 (duration
+    # itself is not a sample); chunks of 4 samples give 3 chunks
+    import orekit_tracks
+    import simulation
+    monkeypatch.setattr(config.settings.simulation, "duration", 9450.0)
+    monkeypatch.setattr(config.settings.simulation,
+                        "propagation_chunk_samples", 4)
+
+    built, chunks, dopSamples, windows, dates = [], [], [], [], []
+    build = orekit_tracks.build_tracks
+    advance = orekit_tracks.OrekitSatelliteTrack.advance
+    propagate = simulation.propagate_constellation
+    series = dop.dop_series
+    window = dv.window_length
+
+    def spy_build(initialOrbits, Moon, initialDate, times, *args, **kw):
+        built.append(np.array(times))
+        return build(initialOrbits, Moon, initialDate, times, *args, **kw)
+
+    def spy_advance(self, first, last):
+        chunks.append((id(self), first, last))
+        return advance(self, first, last)
+
+    def spy_propagate(tracks, n_dates, *args):
+        dates.append(n_dates)
+        return propagate(tracks, n_dates, *args)
+
+    def spy_series(bodyPos, *args):
+        dopSamples.append(len(bodyPos))
+        return series(bodyPos, *args)
+
+    def spy_window(times, period, max_fraction=0.5):
+        result = window(times, period, max_fraction)
+        windows.append((np.array(times), float(result)))
+        return result
+
+    monkeypatch.setattr(orekit_tracks, "build_tracks", spy_build)
+    monkeypatch.setattr(orekit_tracks.OrekitSatelliteTrack, "advance",
+                        spy_advance)
+    monkeypatch.setattr(simulation, "propagate_constellation", spy_propagate)
+    monkeypatch.setattr(dop, "dop_series", spy_series)
+    monkeypatch.setattr(dv, "window_length", spy_window)
+
+    result = analysis.designEvaluation(DESIGN, STEP, POINTS)
+
+    (times, ) = built
+    np.testing.assert_array_equal(times, np.arange(11) * 900.0)
+    assert dates == [11]
+    # each of the 24 satellites goes through the same 3 chunks, chunk by
+    # chunk (date-major)
+    assert [c[1:] for c in chunks[::N_SATS]] == [(0, 3), (4, 7), (8, 10)]
+    assert len(chunks) == 3 * N_SATS
+    assert dopSamples == [11]
+    # one window per satellite: its period (more than 2.5 hours for
+    # a = 12000 km) is limited to half of the run, 4500 s
+    assert len(windows) == N_SATS
+    for windowTimes, length in windows:
+        np.testing.assert_array_equal(windowTimes, times)
+        assert length == 0.5 * 9000.0
+    assert result.completed_fraction == 1.0
+    assert result.outcome == analysis.evaluation.Outcome.OK
+
+    # another duration gives other values: the run itself changes
+    monkeypatch.setattr(config.settings.simulation, "duration", 4 * 3600.0)
+    del windows[:]
+    longer = analysis.designEvaluation(DESIGN, STEP, POINTS)
+    assert windows[0][1] == 0.5 * (4 * 3600.0 - 900.0)
+    assert (longer.gdop_3sigma, longer.hdop_3sigma) != (
+        result.gdop_3sigma, result.hdop_3sigma)

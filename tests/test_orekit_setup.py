@@ -4,6 +4,7 @@ import math
 import os
 import sys
 import threading
+import types
 
 import numpy as np
 import pytest
@@ -369,12 +370,18 @@ def test_make_srp_uses_conical_shadow_of_spherical_moon(setup, world):
 
 def test_make_srp_follows_eclipse_settings(setup, world, monkeypatch):
     from org.orekit.bodies import CelestialBodyFactory
-    monkeypatch.setattr(config.settings.events, "eclipse_max_check", 120.0)
-    monkeypatch.setattr(config.settings.events, "eclipse_threshold", 1.0e-5)
-    srp = setup.make_srp(CelestialBodyFactory.getSun(), _Moon(), 3.92, 1.8)
+    from fakes.no_settings import forbid_settings
+    # the events section is an argument: the settings are not read
+    forbid_settings(monkeypatch, setup)
+    events = types.SimpleNamespace(eclipse_max_check=120.0,
+                                   eclipse_threshold=1.0e-5,
+                                   eclipse_max_iterations=7)
+    srp = setup.make_srp(CelestialBodyFactory.getSun(), _Moon(), 3.92, 1.8,
+                         events)
     detection = srp.lightFluxModel.getEventDetectionSettings()
     assert detection.maxCheck == 120.0
     assert detection.threshold == 1.0e-5
+    assert detection.maxIter == 7
 
 
 def test_solar_flux_reference_is_the_orekit_default(setup):
@@ -428,8 +435,11 @@ def test_time_to_surface():
     # longer because the satellite starts slowly
     assert t(r, 0.0, mu, radius) < _radial_fall_time(r, radius, mu)
     # never less than the minimum, also at and below the surface
+    assert t(radius, 1.0e6, mu, radius, 7.5) == 7.5
+    assert t(radius - 10.0, 1.0e6, mu, radius, 7.5) == 7.5
+    assert t(r, 0.0, mu, radius, 1.0e9) == 1.0e9
+    # old callers without the minimum get events.crash_min_check
     assert t(radius, 1.0e6, mu, radius) == config.settings.events.crash_min_check
-    assert t(radius - 10.0, 1.0e6, mu, radius) == config.settings.events.crash_min_check
     # faster satellites get shorter intervals
     assert t(r, 2000.0**2, mu, radius) < t(r, 1000.0**2, mu, radius)
 
@@ -483,3 +493,93 @@ def test_context_manager_without_jdk4py():
     with fake_orekit(jdk4py=False):
         with pytest.raises(ImportError):
             import jdk4py  # noqa: F401
+
+
+# ---------------------------------------------------------------------------
+# explicit parameters: the functions get the settings as arguments
+# ---------------------------------------------------------------------------
+def test_data_paths_from_settings():
+    import orekit_setup
+    paths = orekit_setup.data_paths(config.settings)
+    assert paths == {
+        "data_file": config.settings.orekit.data_file,
+        "gravity_dir": config.settings.gravity.data_dir,
+        "file_pattern": config.settings.gravity.file_pattern,
+    }
+
+
+def test_check_data_files_with_explicit_paths(setup, monkeypatch, tmp_path):
+    from fakes.no_settings import forbid_settings
+    forbid_settings(monkeypatch, setup)
+    archive = tmp_path / "archive.zip"
+    archive.write_bytes(b"synthetic")
+    folder = tmp_path / "fields"
+    folder.mkdir()
+    (folder / "moon_field.gfc").write_text("synthetic\n")
+
+    # all paths given: the settings are not read
+    setup.check_data_files(str(archive), str(folder), r"moon_field\.gfc",
+                           "synthetic.yaml")
+    with pytest.raises(FileNotFoundError, match="synthetic.yaml"):
+        setup.check_data_files(str(tmp_path / "none.zip"), str(folder),
+                               r"moon_field\.gfc", "synthetic.yaml")
+    with pytest.raises(FileNotFoundError, match="gravity"):
+        setup.check_data_files(str(archive), str(tmp_path / "none"),
+                               r"moon_field\.gfc", "synthetic.yaml")
+    with pytest.raises(FileNotFoundError, match="other"):
+        setup.check_data_files(str(archive), str(folder), r"other\.gfc",
+                               "synthetic.yaml")
+
+
+def test_init_orekit_with_explicit_paths(setup, world, monkeypatch, tmp_path):
+    from fakes.no_settings import forbid_settings
+    archive = tmp_path / "archive.zip"
+    archive.write_bytes(b"synthetic")
+    folder = tmp_path / "fields"
+    folder.mkdir()
+    (folder / "moon_field.gfc").write_text("synthetic\n")
+    forbid_settings(monkeypatch, setup)
+
+    setup.init_orekit("256m", str(archive), str(folder), r"moon_field\.gfc")
+    vmargs = world.calls_to("orekit_jpype.initVM")[0].kwargs["vmargs"]
+    assert vmargs.endswith("-Xmx256m")
+    curdir = world.calls_to("orekit_jpype.pyhelpers.setup_orekit_curdir")
+    assert curdir[0].args[0] == str(archive)
+
+
+def test_init_orekit_with_explicit_paths_checks_them(setup, world, tmp_path):
+    # the explicit paths are checked, not the paths of the settings
+    with pytest.raises(FileNotFoundError, match="Orekit data"):
+        setup.init_orekit("256m", str(tmp_path / "none.zip"),
+                          str(tmp_path), r".*")
+    assert world.calls_to("orekit_jpype.initVM") == []
+
+
+def test_moon_gravity_provider_with_explicit_file_pattern(setup, world):
+    setup.moon_gravity_provider(4, 3, r"synthetic_field\.gfc")
+    readers = world.gravity_readers
+    assert readers[0].supportedNames == r"synthetic_field\.gfc"
+    load_call = world.calls_to("GravityFieldFactory.getNormalizedProvider")[0]
+    assert load_call.args == (4, 3)
+
+
+def test_make_crash_detector_with_explicit_events(setup, world, monkeypatch):
+    from fakes.no_settings import forbid_settings
+    from fakes.fake_orekit import PVCoordinates, Vector3D
+    moon = _Moon()
+    events = types.SimpleNamespace(crash_threshold=0.25,
+                                   crash_min_check=1.0e9)
+    # the interval class is made before the settings are removed, so the
+    # test also covers a class that another call made
+    setup.make_crash_detector(moon)
+    forbid_settings(monkeypatch, setup)
+    detector = setup.make_crash_detector(moon, events)
+    assert detector.threshold == 0.25
+
+    class State(object):
+        def getPVCoordinates(self):
+            return PVCoordinates(Vector3D(3.0e6, 0.0, 0.0),
+                                 Vector3D(0.0, 1500.0, 0.0))
+
+    # the minimum of events is used, not crash_min_check of the settings
+    assert detector.maxCheck.currentInterval(State(), True) == 1.0e9

@@ -38,29 +38,53 @@ def reset():
     _interval_classes.clear()
 
 
+# the paths of the data files that Orekit needs, from a Settings object
+# (see config.py), as the keyword arguments of check_data_files() and
+# init_orekit(): the Orekit data archive, the folder with the lunar gravity
+# field and the name pattern of the gravity file in that folder
+def data_paths(source_settings):
+    return {
+        "data_file": source_settings.orekit.data_file,
+        "gravity_dir": source_settings.gravity.data_dir,
+        "file_pattern": source_settings.gravity.file_pattern,
+    }
+
+
 # checks that the data files Orekit needs are present, and raises a
 # FileNotFoundError with a clear message if they are not. This does not need
 # the JVM, so main.py can call it before it starts the worker processes
-def check_data_files():
-    if not os.path.isfile(settings.orekit.data_file):
+# The paths are those of data_paths(); source is the settings file that the
+# messages refer to. Each path that is None is read from the settings here,
+# for old callers only. A source of None is read from the settings only
+# when there is a message to give
+def check_data_files(data_file=None, gravity_dir=None, file_pattern=None,
+                     source=None):
+    if data_file is None:
+        data_file = settings.orekit.data_file
+    if gravity_dir is None:
+        gravity_dir = settings.gravity.data_dir
+    if file_pattern is None:
+        file_pattern = settings.gravity.file_pattern
+
+    def where():
+        return settings.source if source is None else source
+
+    if not os.path.isfile(data_file):
         raise FileNotFoundError(
             "Orekit data archive not found: %s (see orekit.data_file in %s)" %
-            (settings.orekit.data_file, settings.source))
+            (data_file, where()))
 
-    if not os.path.isdir(settings.gravity.data_dir):
+    if not os.path.isdir(gravity_dir):
         raise FileNotFoundError(
             "lunar gravity field folder not found: %s "
-            "(see gravity.data_dir in %s)" % (settings.gravity.data_dir,
-                                              settings.source))
+            "(see gravity.data_dir in %s)" % (gravity_dir, where()))
 
-    pattern = re.compile(settings.gravity.file_pattern)
-    if not any(pattern.match(name)
-               for name in os.listdir(settings.gravity.data_dir)):
+    pattern = re.compile(file_pattern)
+    if not any(pattern.match(name) for name in os.listdir(gravity_dir)):
         raise FileNotFoundError(
             "no lunar gravity field file matching %r in %s "
             "(see gravity.file_pattern in %s)" %
-            (settings.gravity.file_pattern, settings.gravity.data_dir,
-             settings.source))
+            (file_pattern, gravity_dir, where()))
 
 
 # starts the JVM (once per process) and loads the Orekit data:
@@ -70,20 +94,30 @@ def check_data_files():
 # The maximum Java heap of each process is capped by max_heap (for example
 # "2048m"), given to the JVM as the option -Xmx..., so that many worker
 # processes do not exhaust the memory
+# data_file, gravity_dir and file_pattern are the paths of data_paths()
 # Calling it again in the same process only attaches the current thread
-def init_orekit(max_heap=None):
+# Each argument that is None is read from the settings here. The worker
+# processes of main.py call it without arguments, as the pool initializer,
+# and get the settings file through the environment (see config.py)
+def init_orekit(max_heap=None, data_file=None, gravity_dir=None,
+                file_pattern=None):
     global _initialised_pid
-
-    if max_heap is None:
-        max_heap = settings.orekit.jvm_max_heap
 
     if _initialised_pid == os.getpid():
         # already done in this process: the calling thread still needs to
-        # be attached to the JVM before it can use Orekit
+        # be attached to the JVM before it can use Orekit. The arguments
+        # are not needed then, so the settings are not read
         attach_thread()
         return
 
-    check_data_files()
+    if max_heap is None:
+        max_heap = settings.orekit.jvm_max_heap
+    if data_file is None:
+        data_file = settings.orekit.data_file
+    if gravity_dir is None:
+        gravity_dir = settings.gravity.data_dir
+
+    check_data_files(data_file, gravity_dir, file_pattern)
     _start_jvm(max_heap)
 
     from java.io import File
@@ -95,9 +129,9 @@ def init_orekit(max_heap=None):
     # added AFTER it, or it would be removed again. from_pip_library=False
     # makes sure that it loads this archive and not the "orekitdata" pip
     # package
-    setup_orekit_curdir(settings.orekit.data_file, from_pip_library=False)
+    setup_orekit_curdir(data_file, from_pip_library=False)
     manager = DataContext.getDefault().getDataProvidersManager()
-    manager.addProvider(DirectoryCrawler(File(settings.gravity.data_dir)))
+    manager.addProvider(DirectoryCrawler(File(gravity_dir)))
 
     _initialised_pid = os.getpid()
 
@@ -177,14 +211,19 @@ def attach_thread():
 # Before this fix the default Orekit reader was used, which loaded the
 # EIGEN-6S EARTH gravity field from orekit-data.zip and applied it around
 # the Moon. Now all default readers are removed and only an ICGEM reader for
-# the lunar file (settings.gravity.file_pattern) is registered
+# the lunar file (file_pattern, gravity.file_pattern of the settings file)
+# is registered
 # The provider is loaded once per process and then reused by every
 # satellite, so the file is not read again for each satellite
-def moon_gravity_provider(degree=None, order=None):
+# Each argument that is None is read from the settings here, for old
+# callers only
+def moon_gravity_provider(degree=None, order=None, file_pattern=None):
     if degree is None:
         degree = settings.gravity.degree
     if order is None:
         order = settings.gravity.order
+    if file_pattern is None:
+        file_pattern = settings.gravity.file_pattern
     key = (int(degree), int(order))
 
     if key in _gravity_providers:
@@ -202,7 +241,7 @@ def moon_gravity_provider(degree=None, order=None):
     # instead of silently setting them to zero
     GravityFieldFactory.clearPotentialCoefficientsReaders()
     GravityFieldFactory.addPotentialCoefficientsReader(
-        ICGEMFormatReader(settings.gravity.file_pattern, False))
+        ICGEMFormatReader(file_pattern, False))
 
     provider = GravityFieldFactory.getNormalizedProvider(key[0], key[1])
     _gravity_providers[key] = provider
@@ -241,9 +280,10 @@ SOLAR_FLUX_REFERENCE = SOLAR_FLUX_PRESSURE * SOLAR_FLUX_DISTANCE**2
 # expensive force model. The spherical Moon gave the same objectives to
 # 1e-7 and is faster. RadiationPressureModel also gives eclipse detectors to
 # the integrator, so the steps stop at the shadow boundaries. Their check
-# interval and accuracy are settings.events.eclipse_max_check and
-# settings.events.eclipse_threshold
-def make_srp(sun, moon, area, cr):
+# interval and accuracy are eclipse_max_check and eclipse_threshold of
+# events (the events section of the settings file, see config.py; None
+# reads that section here, for old callers only)
+def make_srp(sun, moon, area, cr, events=None):
     from org.orekit.forces.radiation import (
         RadiationPressureModel,
         ConicallyShadowedLightFluxModel,
@@ -251,10 +291,12 @@ def make_srp(sun, moon, area, cr):
     from org.orekit.propagation.events import EventDetectionSettings
     from org.orekit.utils import Constants
 
+    if events is None:
+        events = settings.events
     spacecraft = IsotropicRadiationSingleCoefficient(float(area), float(cr))
-    detection = EventDetectionSettings(float(settings.events.eclipse_max_check),
-                                       float(settings.events.eclipse_threshold),
-                                       int(settings.events.eclipse_max_iterations))
+    detection = EventDetectionSettings(float(events.eclipse_max_check),
+                                       float(events.eclipse_threshold),
+                                       int(events.eclipse_max_iterations))
     flux = ConicallyShadowedLightFluxModel(float(SOLAR_FLUX_REFERENCE),
                                            float(Constants.SUN_RADIUS), sun,
                                            float(moon.eqRadius), detection)
@@ -293,16 +335,17 @@ def _crash_interval_class():
 
     @JImplements("org.orekit.propagation.events.intervals.AdaptableInterval")
     class TimeToSurfaceInterval(object):
-        def __init__(self, mu, radius):
+        def __init__(self, mu, radius, minimum):
             self.mu = float(mu)
             self.radius = float(radius)
+            self.minimum = minimum
 
         @JOverride
         def currentInterval(self, state, isForward):
             pv = state.getPVCoordinates()
             return time_to_surface(pv.getPosition().getNorm(),
                                    pv.getVelocity().getNormSq(), self.mu,
-                                   self.radius)
+                                   self.radius, self.minimum)
 
     _interval_classes[os.getpid()] = TimeToSurfaceInterval
     return TimeToSurfaceInterval
@@ -310,7 +353,7 @@ def _crash_interval_class():
 
 # builds an event detector that stops the propagation when the satellite
 # goes below the mean equatorial radius of the Moon. This is the same limit
-# that analysis.propagateConstellation() checks at each sample time. The
+# that simulation.propagate_constellation() checks at each sample time. The
 # sphere is in the Moon inertial frame, so the detector needs no rotation
 # to the body frame. Without it, a satellite could pass below the surface
 # between two sample times and come out again, and the conical shadow model
@@ -319,13 +362,19 @@ def _crash_interval_class():
 # pass below the surface can occur between two checks (with two-body
 # motion). Far from the Moon there are few checks. A fixed interval of 60 s
 # made the propagation 26 % slower; this interval costs approximately 7 %
-def make_crash_detector(moon):
+# events is the events section of the settings file (see config.py), with
+# crash_min_check and crash_threshold; None reads that section here, for
+# old callers only
+def make_crash_detector(moon, events=None):
+    if events is None:
+        events = settings.events
     from org.orekit.bodies import OneAxisEllipsoid
     from org.orekit.propagation.events import AltitudeDetector
     from org.orekit.propagation.events.handlers import StopOnEvent
 
     sphere = OneAxisEllipsoid(float(moon.eqRadius), 0.0, moon.inertialFrame)
-    interval = _crash_interval_class()(moon.mu, moon.eqRadius)
+    interval = _crash_interval_class()(moon.mu, moon.eqRadius,
+                                       events.crash_min_check)
     detector = AltitudeDetector(0.0, sphere).withMaxCheck(interval)
-    detector = detector.withThreshold(float(settings.events.crash_threshold))
+    detector = detector.withThreshold(float(events.crash_threshold))
     return detector.withHandler(StopOnEvent())

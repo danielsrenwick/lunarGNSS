@@ -275,3 +275,48 @@ def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu):
         dv = np.where(valid, dv, np.nan)
 
     return dv / 1000
+
+
+# computes the station-keeping delta v of each satellite (km/s).
+# times (T,) are the sample times in seconds from the start, inertial_pos
+# and inertial_vel are (T, S, 3), and periods (S,) is the initial orbital
+# period of each satellite.
+# The orbital elements are averaged over a window at the start and a window
+# at the end of the run (mean elements), because the osculating elements at
+# a single instant also contain the short-period oscillation within each
+# orbit. Each window is one orbital period long, but not longer than
+# max_fraction of the run (delta_v.window_max_fraction of the settings
+# file), so the two windows never overlap (see window_length).
+# The two window means belong to the window centres, which are only about
+# (run - window) apart. The drift between them is therefore extended
+# linearly to the first and the last sample time, so that the delta v of
+# every design is measured over the whole run. Without this, a long period
+# hid most of the drift (only 17 % of it was seen at a = 50,000 km), and
+# the optimiser was pushed towards high orbits.
+# This was analysis.stationKeepingDv(); the body is unchanged, so the
+# results are the same bit for bit. The helpers are looked up as module
+# globals at each call, so a test can still patch dv.calc_dv
+def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
+                       max_fraction):
+    times = np.asarray(times, dtype=float)
+    nSats = inertial_pos.shape[1]
+    startA, startE = np.empty(nSats), np.empty(nSats)
+    endA, endE = np.empty(nSats), np.empty(nSats)
+    startNormal, endNormal = np.empty((nSats, 3)), np.empty((nSats, 3))
+
+    for j in range(nSats):
+        a, e, i, hUnit = osculating_elements(inertial_pos[:, j],
+                                             inertial_vel[:, j], mu)
+        window = window_length(times, periods[j], max_fraction)
+        first, last = averaging_windows(times, window)
+        startMean = mean_elements(a[first], e[first], i[first], hUnit[first])
+        endMean = mean_elements(a[last], e[last], i[last], hUnit[last])
+
+        # mean elements at the first and at the last sample time
+        c0, c1 = window_centres(times, first, last)
+        startA[j], startE[j], _, startNormal[j] = extrapolate_elements(
+            startMean, endMean, c0, c1, times[0])
+        endA[j], endE[j], _, endNormal[j] = extrapolate_elements(
+            startMean, endMean, c0, c1, times[-1])
+
+    return calc_dv(startA, startE, startNormal, endA, endE, endNormal, mu)

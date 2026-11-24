@@ -246,6 +246,9 @@ class Problem:
         self.n_ieq_constr = (n_ieq_constr if "n_constr" not in kwargs
                              else max(n_ieq_constr, kwargs["n_constr"]))
         self.n_eq_constr = n_eq_constr
+        # pymoo 0.6 passes the keywords of evaluate() (for example the
+        # algorithm) to _evaluate only when requires_kwargs is True
+        self.requires_kwargs = kwargs.pop("requires_kwargs", False)
         self.data = dict(**kwargs)
         self.vtype = vtype
         self.xl = None if xl is None else np.asarray(xl).astype(float)
@@ -263,6 +266,8 @@ class Problem:
 
     def evaluate(self, X, *args, return_values_of=None,
                  return_as_dictionary=False, **kwargs):
+        if not self.requires_kwargs:
+            kwargs = dict()
         if return_values_of is None:
             return_values_of = ["F"]
             if self.n_ieq_constr > 0:
@@ -285,9 +290,13 @@ class Problem:
         ret = {}
         for name, v in out.items():
             if v is not None:
-                if isinstance(v, list):
-                    v = np.column_stack(v)
-                ret[name] = np.array(v).reshape(shape[name]).astype(np.float64)
+                # only F, G and H are reshaped; another key (for example
+                # the extras of main.iterationProblem) is kept as it is
+                if name in shape:
+                    if isinstance(v, list):
+                        v = np.column_stack(v)
+                    v = np.array(v).reshape(shape[name])
+                ret[name] = np.array(v).astype(np.float64)
         for name in return_values_of:
             if name not in ret:
                 ret[name] = np.full(shape.get(name, len(X)), np.inf)

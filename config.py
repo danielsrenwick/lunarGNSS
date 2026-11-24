@@ -17,6 +17,10 @@ that has imported it sees the new values, and it sets LUNARGNSS_CONFIG, so
 the worker processes that start later read the same file.
 
 A relative path in the file is relative to the folder of that file.
+
+main.py stores the settings of each run in <generations dir>/settings.yaml
+(dump_settings), and a resumed run reads them from there. diff_settings
+gives the differences between two Settings objects, key by key.
 """
 import datetime
 import os
@@ -32,6 +36,12 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_FILE = os.path.join(REPO_DIR, "config.yaml")
 # environment variable with the path of another settings file
 CONFIG_ENV = "LUNARGNSS_CONFIG"
+# name of the file in which main.py stores the settings of a run, in the
+# folder of its generation files
+RUN_SETTINGS_FILE = "settings.yaml"
+# version of the layout of a stored settings file (the key schema_version).
+# A settings file without the key (config.yaml) is read as this version
+SCHEMA_VERSION = 1
 
 Positive = Annotated[float, Field(gt=0)]
 NonNegative = Annotated[float, Field(ge=0)]
@@ -78,10 +88,16 @@ class Simulation(_Section):
             return value.replace(tzinfo=datetime.timezone.utc)
         return value.astimezone(datetime.timezone.utc)
 
+    # the delta v needs at least two sample times (it compares the mean
+    # elements at the start with those at the end), and the sample times
+    # are 0, step_size, ... below duration: so duration must be at least
+    # two steps
     @model_validator(mode="after")
-    def _at_least_one_step(self):
-        if self.step_size > self.duration:
-            raise ValueError("step_size must not be longer than duration")
+    def _at_least_two_steps(self):
+        if self.duration < 2.0 * self.step_size:
+            raise ValueError("duration must be at least 2 * step_size "
+                             "(%r s), so that the run has at least two "
+                             "sample times" % (2.0 * self.step_size, ))
         return self
 
 
@@ -141,10 +157,22 @@ class Orekit(_Section):
 
 class Constraints(_Section):
     penalty: Positive
-    max_satellites: PositiveInt
+    # None (null in the file): no limit on the number of satellites, so a
+    # design with any number can be feasible (the number of satellites is
+    # still an objective). A number: constraint g1 = satellites -
+    # max_satellites (see evaluation.encode)
+    max_satellites: Optional[PositiveInt] = None
     max_gdop: Positive
     max_hdop: Positive
     max_dv: Positive  # km/s
+    # None: a DOP sample without a value (fewer than four visible
+    # satellites, or a singular geometry) counts as the penalty in the 3
+    # sigma GDoP and HDoP (with max_satellites 60, this is the problem
+    # definition of the original runs). A fraction in [0, 1): the GDoP and
+    # HDoP objectives use only the covered samples, and a last
+    # constraint g5 = gap fraction - max_coverage_gap is added (see
+    # evaluation.encode)
+    max_coverage_gap: Optional[Annotated[float, Field(ge=0, lt=1)]] = None
 
 
 # the range [lower, upper] of one design variable
@@ -267,6 +295,13 @@ def read_settings(path):
         raise ValueError("%s: the settings file must be a YAML mapping" % path)
     if "source" in data:
         raise ValueError("%s: 'source' is not a setting" % path)
+    # schema_version is not a setting: it tells which layout a stored file
+    # has (see dump_settings)
+    version = data.pop("schema_version", SCHEMA_VERSION)
+    if version != SCHEMA_VERSION:
+        raise ValueError("%s: schema_version %r is not supported (this "
+                         "program reads version %d)" %
+                         (path, version, SCHEMA_VERSION))
     result = Settings.model_validate(
         data, context={"base_dir": os.path.dirname(path)})
     result.source = path
@@ -282,6 +317,90 @@ def load(path=None):
         setattr(settings, name, getattr(new, name))
     os.environ[CONFIG_ENV] = new.source
     return settings
+
+
+# the YAML writer of dump_settings: safe_dump, with each range (a tuple or
+# a list) as a plain list on one line, [lower, upper], as in config.yaml
+class _SettingsDumper(yaml.SafeDumper):
+    pass
+
+
+def _flow_list(dumper, value):
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", list(value),
+                                     flow_style=True)
+
+
+_SettingsDumper.add_representer(list, _flow_list)
+_SettingsDumper.add_representer(tuple, _flow_list)
+
+
+# writes the validated values of `values` (a Settings object) to the YAML
+# file `path`, so that read_settings(path) gives the same values back. The
+# paths are written as they are in `values` (absolute after read_settings),
+# so the file does not depend on the folder in which it is. The file that
+# the values came from (values.source) is only a comment, because 'source'
+# is not a setting. The file is written to a temporary file first and then
+# renamed, so a stop part-way through does not leave half a file
+def dump_settings(values, path):
+    data = {"schema_version": SCHEMA_VERSION}
+    # the Python values, not mode="json": the JSON mode writes an infinite
+    # float as null, which does not read back. PyYAML writes each float
+    # with repr() (and inf as .inf), which reads back exactly, and the
+    # date with its time zone
+    data.update(values.model_dump())
+    header = ("# The settings of one optimisation run, written by main.py when\n"
+              "# the run started. main.py --resume uses these values, not\n"
+              "# the values of config.yaml.\n"
+              "# source: %s\n" % (values.source or "unknown"))
+    text = header + yaml.dump(data, Dumper=_SettingsDumper, sort_keys=False,
+                              default_flow_style=False)
+    path = os.path.abspath(path)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(temporary, path)
+    return path
+
+
+# the values of a Settings object as {"section.key": value}, in the order
+# of the fields. A range is one value (a tuple), not one key per bound
+def flat_settings(values):
+    flat = {}
+
+    def add(prefix, node):
+        for key, value in node.items():
+            name = prefix + key
+            if isinstance(value, dict):
+                add(name + ".", value)
+            else:
+                flat[name] = value
+
+    add("", values.model_dump())
+    return flat
+
+
+# the settings that differ between `old` and `new` (Settings objects), as a
+# list of (key, old value, new value) in the order of the fields. The
+# source file is not a setting, so it is not compared. An empty list means
+# that the two objects give the same run
+def diff_settings(old, new):
+    # both objects are Settings, so they have the same keys
+    a, b = flat_settings(old), flat_settings(new)
+    return [(key, a[key], b[key]) for key in a if a[key] != b[key]]
+
+
+# one text line for each difference of diff_settings(old, new), for
+# example "constraints.max_gdop: 10.0 in the run, 12.0 in config.yaml",
+# where old_name and new_name name the two sides
+def format_differences(differences, old_name, new_name):
+    def show(value):
+        if isinstance(value, datetime.datetime):
+            return value.isoformat()
+        return repr(value)
+
+    return ["%s: %s %s, %s %s" % (key, show(old), old_name, show(new),
+                                  new_name)
+            for key, old, new in differences]
 
 
 # the settings of this process, read when this module is first imported

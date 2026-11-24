@@ -4,10 +4,17 @@
 #   python main.py [--config FILE] [--resume FILE] [--generations-dir DIR]
 #                  [--cpus N]
 #
-# All the settings are in config.yaml (see config.py).
+# All the settings are in config.yaml (see config.py). A new run stores
+# its settings in <generations dir>/settings.yaml, and --resume continues
+# with the settings stored with the run, not with config.yaml (see
+# store_settings and resume_settings).
 #
-# Each design is simulated by analysis.constellationAnalysis() in a pool of
-# worker processes. Each worker starts its own JVM ONCE, in the pool
+# Each design is simulated by analysis.designEvaluation() in a pool of
+# worker processes. Each worker returns an evaluation.EvalResult (an
+# outcome, a reason and the raw measurements), and evaluation.encode()
+# makes the objectives and constraints of pymoo from them in this process.
+# One JSON line for each design is appended to
+# <generations dir>/evaluations.jsonl. Each worker starts its own JVM ONCE, in the pool
 # initializer (orekit_setup.init_orekit), and keeps it for every design it
 # simulates. One pool is used for the whole run.
 #
@@ -24,6 +31,8 @@
 import argparse
 import atexit
 import copy
+import datetime
+import glob
 import multiprocessing
 import os
 import sys
@@ -35,7 +44,13 @@ import numpy as np
 import config
 from config import settings
 import analysis
+import evaluation
+import simulation
 import orekit_setup
+
+# raised by iterationProblem._evaluate when a design gave a Python error
+# (see evaluation.EvaluationBugError)
+EvaluationBugError = evaluation.EvaluationBugError
 
 from pymoo.core.problem import Problem
 from pymoo.core.repair import Repair
@@ -55,6 +70,31 @@ except ImportError:  # pragma: no cover - depends on the environment
 _pool = None
 # True once close_pool() has been registered to run when Python exits
 _closeRegistered = False
+# the JSON Lines file to which _evaluate appends one record for each
+# evaluated design, or None for no records. main() sets it (see
+# set_evaluations_log). It is a module variable and not an attribute of
+# iterationProblem, so it is not saved in the generation files
+_evaluationsLog = None
+# the session written in each evaluation record (see new_session), or None
+_evaluationsSession = None
+
+
+# sets the file for the evaluation records (None: no records) and the
+# session written in each record, and returns the previous (path, session)
+def set_evaluations_log(path, session=None):
+    global _evaluationsLog, _evaluationsSession
+    previous = (_evaluationsLog, _evaluationsSession)
+    _evaluationsLog, _evaluationsSession = path, session
+    return previous
+
+
+# a new session name for the evaluation records: the UTC start time and
+# the process number, for example "20261124T101500.123456Z-4242". Each
+# call of main() has its own session, so the records of a generation that
+# is evaluated again (--resume) can be told apart from the earlier ones
+def new_session():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return "%s-%d" % (now.strftime("%Y%m%dT%H%M%S.%fZ"), os.getpid())
 
 
 # indices of the integer design variables s and p in each design vector
@@ -92,76 +132,120 @@ class iterationProblem(Problem):
         super().__init__(
             n_var=7,  # a, e, i, aop, s, p, f
             n_obj=4,  # gdop, hdop, deltav, t
-            n_ieq_constr=4,  # g1 to g4
+            # g1 to g4, and g5 (the coverage gaps) if
+            # constraints.max_coverage_gap is set (see evaluation.encode).
+            # n_ieq_constr is an attribute of every pymoo Problem, so it is
+            # saved with the generations, and a resumed run uses the
+            # settings stored with the run (see resume_settings)
+            n_ieq_constr=evaluation.constraint_count(settings.constraints),
             xl=lowerBounds,
-            xu=upperBounds)
+            xu=upperBounds,
+            # pymoo then passes the algorithm to _evaluate, which writes
+            # the number of the generation in the evaluation records.
+            # requires_kwargs is an attribute of every pymoo 0.6 Problem,
+            # so the saved generations of older runs have it too (False:
+            # their records have no generation number, see main())
+            requires_kwargs=True)
 
     def _evaluate(self, x, out, *args, **kwargs):
         x = np.asarray(x, dtype=float)
-        # s and p are rounded as in constellation.py
-        nSats = np.round(x[:, 4]) * np.round(x[:, 5])
+        # the number of constraints is fixed when the problem is made. A
+        # run that was started with another max_coverage_gap setting would
+        # give G with the wrong number of columns. It is checked before any
+        # design is simulated
+        check_constraint_count(self)
 
-        # a design with more than settings.constraints.max_satellites satellites violates
-        # constraint g1 whatever its simulation gives, so it is not
-        # simulated. These designs took a quarter of the time of a
-        # generation, and they are the slowest designs to simulate. Each
-        # gets the penalty for GDoP, HDoP and delta v, and its true number
-        # of satellites (see skipped_result)
-        simulate = nSats <= settings.constraints.max_satellites
-        results = np.array([skipped_result(t) for t in nSats],
-                           dtype=float).reshape(-1, 4)
-        if np.any(simulate):
-            # initialises the simulation for the designs to simulate
-            simulated = np.asarray(poolHandler(x[simulate]), dtype=float)
-            results[simulate] = simulated.reshape(-1, 4)
+        # every design is simulated, whatever its number of satellites
+        # (before, a design with more than 60 was not simulated and got the
+        # penalty). With constraints.max_satellites a number, a larger
+        # design violates constraint g1, but its measured objectives tell
+        # CTAEA how far it is from a good design
+        results = list(poolHandler(x)) if len(x) else []
 
-        # split data from results into seperate variables
-        gdop = results[:, 0]  # gdop
-        hdop = results[:, 1]  # hdop
-        deltav = results[:, 2]  # delta v (km/s)
-        t = results[:, 3]  # number of satellites in the constellation
-        # define constraints for the results of each variable (all limits
-        # are in config.yaml). A design with a positive value violates the
-        # constraint and is discarded by CTAEA
-        g1 = nSats - settings.constraints.max_satellites  # t <= MAX_SATELLITES
-        g2 = gdop - settings.constraints.max_gdop  # gdop <= MAX_GDOP
-        g3 = hdop - settings.constraints.max_hdop  # hdop <= MAX_HDOP
-        g4 = deltav - settings.constraints.max_dv  # dv <= MAX_DV_OPTIMISER
-        # the simulation of a skipped design did not calculate its GDoP,
-        # HDoP and delta v, so those constraints are 0 (not violated) and
-        # only g1 counts. Its constraint violation is then the number of
-        # extra satellites, which is close to what a simulated design with
-        # too many satellites usually got: such designs have many
-        # satellites, so their DOP and delta v are usually within the limits
-        for g in (g2, g3, g4):
-            g[~simulate] = 0.0
+        # the records are written before encode(), so that the record of
+        # a BUG is kept too. pymoo passes the algorithm, whose n_iter is the
+        # number of the generation that is evaluated
+        if _evaluationsLog is not None:
+            algorithm = kwargs.get("algorithm")
+            evaluation.append_jsonl(_evaluationsLog, results, x,
+                                    getattr(algorithm, "n_iter", None),
+                                    _evaluationsSession)
+
+        # the objectives and constraints (all limits are in config.yaml).
+        # A BUG result raises EvaluationBugError here, before pymoo stores
+        # anything, so run_optimisation() stops before save_generation()
+        # and --resume repeats this generation
+        F, G = evaluation.encode(results, x, settings.constraints)
         # returns the results of the current iteration back to CTAEA
-        out["F"] = np.column_stack([gdop, hdop, deltav, t])
-        out["G"] = np.column_stack([g1, g2, g3, g4])
+        out["F"] = F
+        out["G"] = G
+        # pymoo copies these keys to each individual; the optimisation
+        # does not use them (see evaluation.extras)
+        out.update(evaluation.extras(results))
 
 
-# the result of a design that is not simulated because it has more than
-# settings.constraints.max_satellites satellites: the penalty for GDoP, HDoP and delta v,
-# and its true number of satellites t
-def skipped_result(t):
-    return [float(settings.constraints.penalty)] * 3 + [float(t)]
+# raised when the settings give another number of constraints than the
+# problem of the run has
+class ConstraintCountError(ValueError):
+    pass
+
+
+# raises ConstraintCountError if constraints.max_satellites and
+# constraints.max_coverage_gap of the current settings give another number
+# of constraints than the problem (of a new or a saved run) has
+def check_constraint_count(problem):
+    expected = evaluation.constraint_count(settings.constraints)
+    if problem.n_ieq_constr != expected:
+        raise ConstraintCountError(
+            "constraints.max_satellites (%s) and "
+            "constraints.max_coverage_gap (%s) give %d constraints, but "
+            "this run was started with %d. Use the settings of the run "
+            "(see resume_settings): a run from before the settings were "
+            "stored needs max_satellites: 60 and max_coverage_gap: null" %
+            (settings.constraints.max_satellites,
+             settings.constraints.max_coverage_gap, expected,
+             problem.n_ieq_constr))
+
+
+# the number of satellites of a design vector (s and p rounded as in
+# constellation.py)
+def design_size(config):
+    return int(np.round(float(config[4])) * np.round(float(config[5])))
+
+
+# True for a Java exception (JPype raises each one as a jpype.JException).
+# jpype is imported here, so that importing main does not need it
+def _is_java_error(error):
+    try:
+        from jpype import JException
+    except ImportError:  # pragma: no cover - depends on the environment
+        return False
+    return isinstance(error, JException)
 
 
 # setup up and runs the simulation for the given constellation configuration
+# and returns its evaluation.EvalResult
 # The time between DOP samples and the number of surface points are set in
 # config.yaml (simulation.step_size and simulation.points)
 def analyses(config):
     try:
         # performs the simulation for the given constellation design
-        return analysis.constellationAnalysis(config, settings.simulation.step_size,
-                                              settings.simulation.points)
-    except Exception:
-        # an unexpected error in one design must not stop a run of many
-        # days: the error is printed and the design gets the penalty
+        return analysis.designEvaluation(config,
+                                         settings.simulation.step_size,
+                                         settings.simulation.points)
+    except Exception as error:
+        # the exception is caught here, in the worker, so that the pool
+        # survives. A Java exception is a failure of the design. Any other
+        # exception is a bug in the program: its record is a BUG, and
+        # iterationProblem._evaluate stops the run with the traceback
         print("\nsimulation failed for design %s:" % (list(config), ),
               file=sys.stderr)
         traceback.print_exc()
-        return analysis.penalty_result()
+        if _is_java_error(error):
+            return evaluation.java_failure(
+                design_size(config),
+                simulation.error_message(error))
+        return evaluation.bug(design_size(config), traceback.format_exc())
 
 
 # returns the multiprocessing context for the worker pool. 'forkserver'
@@ -185,7 +269,8 @@ def get_pool(cpus=None):
         # a worker whose initializer fails is replaced by a new worker that
         # fails again, without end. So the data files are checked here,
         # in this process, before any worker starts
-        orekit_setup.check_data_files()
+        orekit_setup.check_data_files(source=settings.source,
+                                      **orekit_setup.data_paths(settings))
         _pool = _pool_context().Pool(
             int(cpus),
             initializer=orekit_setup.init_orekit,
@@ -451,23 +536,130 @@ def parse_args(argv=None):
         default=None,
         help="continue from a saved generation file, for example "
         "generations/evolution_120.npy")
+    # the defaults of --generations-dir and --cpus are set after the
+    # parse, so that main() knows which options the command line gave: on
+    # --resume, the others come from the settings stored with the run
     parser.add_argument(
         "--generations-dir",
         metavar="DIR",
-        default=settings.optimiser.generations_dir,
+        default=None,
         help="folder for the saved generations (made if it does not "
-        "exist; default: %(default)s)")
+        "exist; default: %s, or with --resume the folder of FILE if it "
+        "has %s)" % (settings.optimiser.generations_dir,
+                     config.RUN_SETTINGS_FILE))
     parser.add_argument(
         "--cpus",
         metavar="N",
         type=_positive_int,
-        default=settings.parallel.cpus,
-        help="number of worker processes (default: %(default)s)")
-    return parser.parse_args(argv)
+        default=None,
+        help="number of worker processes (default: %s, or with --resume "
+        "the value stored with the run)" % settings.parallel.cpus)
+    args = parser.parse_args(argv)
+    args.given = {name for name in ("generations_dir", "cpus")
+                  if getattr(args, name) is not None}
+    if args.generations_dir is None:
+        args.generations_dir = settings.optimiser.generations_dir
+    if args.cpus is None:
+        args.cpus = settings.parallel.cpus
+    return args
+
+
+# raised when a folder already has the settings of another run
+class SettingsMismatchError(RuntimeError):
+    pass
+
+
+# raised when a new run would write to a folder that already has saved
+# generations (it would overwrite evolution_1.npy and the later files)
+class RunExistsError(RuntimeError):
+    pass
+
+
+# raises RunExistsError if the folder has saved generations
+# (evolution_<n>.npy)
+def check_new_run_folder(folder):
+    saved = sorted(glob.glob(os.path.join(glob.escape(folder),
+                                          "evolution_*.npy")))
+    if saved:
+        raise RunExistsError(
+            "%s already has the saved generations of a run (%d files, for "
+            "example %s). A new run would overwrite them. Use --resume FILE "
+            "to continue that run, or another --generations-dir." %
+            (folder, len(saved), os.path.basename(saved[0])))
+
+
+# the file with the settings stored with the run in the folder `folder`
+def run_settings_file(folder):
+    return os.path.join(folder, config.RUN_SETTINGS_FILE)
+
+
+# the settings of a new run that writes its generations to generationsDir:
+# the current settings, with the folder that the run really uses (the
+# --generations-dir option can differ from the settings file)
+def new_run_settings(generationsDir):
+    values = settings.model_copy(deep=True)
+    values.optimiser.generations_dir = os.path.abspath(generationsDir)
+    return values
+
+
+# stores the settings `values` of a run in <folder>/settings.yaml (with
+# config.dump_settings) and returns its path. If the folder already has a settings file, it is kept when it has the
+# same values; with other values, the folder has the generations of
+# another run, and SettingsMismatchError stops the program before it
+# mixes the two runs
+def store_settings(values, folder):
+    path = run_settings_file(folder)
+    if os.path.exists(path):
+        differences = config.diff_settings(config.read_settings(path),
+                                           values)
+        if differences:
+            raise SettingsMismatchError(
+                "%s has the settings of another run. Use another "
+                "--generations-dir, or remove the old run from that "
+                "folder. The differences are:\n  %s" %
+                (path, "\n  ".join(config.format_differences(
+                    differences, "in the folder", "in this run"))))
+        return path
+    return config.dump_settings(values, path)
+
+
+# on --resume FILE: loads the settings stored with the run (settings.yaml
+# in the folder of FILE) with config.load, so that the worker processes
+# read them too, and prints how they differ from the settings file given
+# by --config (or config.yaml). The options that the command line did not
+# give come from the stored run: the generations folder is the folder of
+# FILE, and the number of workers is parallel.cpus of the run. Returns the
+# path of the stored file, or None for a run from before the settings were
+# stored: then the current settings are used, as before
+def resume_settings(args):
+    folder = os.path.dirname(os.path.abspath(args.resume))
+    path = run_settings_file(folder)
+    if not os.path.exists(path):
+        print("WARNING: %s does not exist (a run from before the settings "
+              "were stored with the run). The run continues with the "
+              "settings of %s." % (path, settings.source), file=sys.stderr)
+        return None
+    live = settings.model_copy(deep=True)
+    config.load(path)
+    differences = config.diff_settings(settings, live)
+    if differences:
+        print("The run continues with the settings in %s. These differ "
+              "from %s:\n  %s" %
+              (path, live.source, "\n  ".join(config.format_differences(
+                  differences, "in the run", "in the settings file"))),
+              file=sys.stderr)
+    if "generations_dir" not in args.given:
+        args.generations_dir = folder
+    if "cpus" not in args.given:
+        args.cpus = settings.parallel.cpus
+    return path
 
 
 def main(argv=None):
     args = parse_args(argv)
+    # the stored settings are loaded first, because the defaults of the
+    # options come from them
+    stored = resume_settings(args) if args.resume else None
 
     # np.save does not create folders, so the folder for the generation
     # files is made here
@@ -475,15 +667,49 @@ def main(argv=None):
 
     if args.resume:
         run = load_run(args.resume)
+        # stops before the pool is made and before any design is
+        # simulated, if the settings give another number of constraints
+        # (for example a run from before the settings were stored, resumed
+        # with max_coverage_gap set in config.yaml)
+        check_constraint_count(run.problem)
+        # a run saved before the evaluation records has
+        # requires_kwargs=False; with True, the records of the next
+        # generations get their generation number
+        run.problem.requires_kwargs = True
+        # a run that continues in another folder takes its settings with
+        # it, so that the next --resume from that folder finds them. The
+        # copy names the new folder in optimiser.generations_dir, as the
+        # settings of a new run do, so that a run made later from it does
+        # not write to the old folder
+        if stored is not None and (os.path.abspath(args.generations_dir)
+                                   != os.path.dirname(stored)):
+            config.load(store_settings(
+                new_run_settings(args.generations_dir),
+                args.generations_dir))
     else:
+        # a new run would overwrite the generations of an earlier run in
+        # the same folder
+        check_new_run_folder(args.generations_dir)
+        # the settings of the run are stored before the first generation,
+        # and loaded again from the stored file, so that the worker
+        # processes read that file and not config.yaml (which can change
+        # while the run goes on)
+        config.load(store_settings(new_run_settings(args.generations_dir),
+                                   args.generations_dir))
         run = new_run()
 
+    # one JSON line for each evaluated design (see evaluation.record),
+    # with the session of this call
+    previousLog = set_evaluations_log(
+        os.path.join(args.generations_dir, "evaluations.jsonl"),
+        new_session())
     # creates the pool now, so that its size comes from --cpus
     get_pool(args.cpus)
     try:
         run_optimisation(run, args.generations_dir)
     finally:
         close_pool()
+        set_evaluations_log(*previousLog)
     return run
 
 

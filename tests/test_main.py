@@ -5,6 +5,7 @@ in sys.modules, because iterationProblem is a subclass of pymoo's Problem.
 The tests at the end use the real pymoo 0.6 (they are skipped when it is not
 installed), with a fake simulation. All designs and results are synthetic.
 """
+import json
 import os
 import pickle
 import subprocess
@@ -15,11 +16,22 @@ import numpy as np
 import pytest
 
 from fakes import fake_pymoo
+from fakes.eval_results import bug, failed, ok, rows_to_results
 
 import config
+import evaluation
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.dirname(os.path.abspath(__file__))
+
+
+# Most tests here check the problem with the satellite limit of the earlier
+# runs (constraint g1 = satellites - 60). The tests of a problem without
+# the limit (max_satellites None, the default in config.yaml) set it to
+# None themselves.
+@pytest.fixture(autouse=True)
+def _satellite_limit_60(monkeypatch):
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
 
 
 class FakePool(object):
@@ -74,11 +86,11 @@ def main(monkeypatch):
     monkeypatch.setattr(module, "atexit",
                         types.SimpleNamespace(register=registered.append))
     monkeypatch.setattr(module.orekit_setup, "check_data_files",
-                        lambda: checks.append(True))
+                        lambda **paths: checks.append(paths))
     # a test that runs designs without its own fake simulation must not
     # run the real simulation (analyses() would hide its errors)
     real_simulations = []
-    monkeypatch.setattr(module.analysis, "constellationAnalysis",
+    monkeypatch.setattr(module.analysis, "designEvaluation",
                         lambda *args: real_simulations.append(args))
     module._test_contexts = contexts
     module._test_registered = registered
@@ -90,13 +102,13 @@ def main(monkeypatch):
 
 
 def fake_results(value=1.0):
-    """A fake constellationAnalysis that returns synthetic results."""
+    """A fake analysis.designEvaluation that returns synthetic results."""
     calls = []
 
     def analysis_fn(design, stepSize, points):
         calls.append((list(design), stepSize, points))
         s, p = int(round(design[4])), int(round(design[5]))
-        return [2.0 * value, value, 0.01 * value, s * p]
+        return ok(2.0 * value, value, 0.01 * value, s * p)
 
     return analysis_fn, calls
 
@@ -153,15 +165,16 @@ def test_problem_bounds_unchanged(main):
 
 
 def test_constraints_use_config(main, monkeypatch):
-    # results of the three designs that are simulated (the second design
-    # has 70 satellites and is not simulated)
-    results = [[3.0, 2.0, 0.5, 20], [12.0, 11.0, 1.5, 50],
-               [config.settings.constraints.penalty] * 4]
+    # results of the four designs; every design is simulated, also the
+    # second one with 70 satellites (no design is skipped)
+    c = config.settings.constraints
+    results = [[3.0, 2.0, 0.5, 20], [4.0, 1.0, 0.25, 70],
+               [12.0, 11.0, 1.5, 50]]
     seen = []
 
     def pool_handler(x):
         seen.append(np.array(x))
-        return results
+        return rows_to_results(results) + [failed(9)]
 
     monkeypatch.setattr(main, "poolHandler", pool_handler)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
@@ -170,53 +183,110 @@ def test_constraints_use_config(main, monkeypatch):
                   [8000.0, 0.1, 50.0, 0.0, 3.0000001, 2.9999999, 0.5]])
 
     out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
-    # only the designs with at most MAX_SATELLITES satellites are simulated
     assert len(seen) == 1
-    np.testing.assert_array_equal(seen[0], x[[0, 2, 3]])
-    skipped = [config.settings.constraints.penalty] * 3 + [70]
+    np.testing.assert_array_equal(seen[0], x)
     np.testing.assert_array_equal(
-        out["F"], np.array([results[0], skipped, results[1], results[2]],
-                           dtype=float))
+        out["F"], np.array(results + [[c.penalty] * 4], dtype=float))
     G = out["G"]
     assert G.shape == (4, 4)
-    np.testing.assert_allclose(G[:, 0],
-                               [20 - config.settings.constraints.max_satellites,
-                                70 - config.settings.constraints.max_satellites,
-                                50 - config.settings.constraints.max_satellites,
-                                9 - config.settings.constraints.max_satellites])
-    # the skipped design: g2 to g4 were not calculated, so they are 0
-    np.testing.assert_allclose(G[:, 1], [3.0 - config.settings.constraints.max_gdop, 0.0,
-                                         12.0 - config.settings.constraints.max_gdop,
-                                         config.settings.constraints.penalty - config.settings.constraints.max_gdop])
-    np.testing.assert_allclose(G[:, 2], [2.0 - config.settings.constraints.max_hdop, 0.0,
-                                         11.0 - config.settings.constraints.max_hdop,
-                                         config.settings.constraints.penalty - config.settings.constraints.max_hdop])
-    np.testing.assert_allclose(
-        G[:, 3], [0.5 - config.settings.constraints.max_dv, 0.0,
-                  1.5 - config.settings.constraints.max_dv,
-                  config.settings.constraints.penalty - config.settings.constraints.max_dv])
+    np.testing.assert_allclose(G[:, 0], [20 - c.max_satellites,
+                                         70 - c.max_satellites,
+                                         50 - c.max_satellites,
+                                         9 - c.max_satellites])
+    np.testing.assert_allclose(G[:, 1], [3.0 - c.max_gdop, 4.0 - c.max_gdop,
+                                         12.0 - c.max_gdop,
+                                         c.penalty - c.max_gdop])
+    np.testing.assert_allclose(G[:, 2], [2.0 - c.max_hdop, 1.0 - c.max_hdop,
+                                         11.0 - c.max_hdop,
+                                         c.penalty - c.max_hdop])
+    np.testing.assert_allclose(G[:, 3], [0.5 - c.max_dv, 0.25 - c.max_dv,
+                                         1.5 - c.max_dv,
+                                         c.penalty - c.max_dv])
     # feasible, infeasible (only g1), infeasible, infeasible
     assert np.all(G[0] <= 0)
-    assert G[1, 0] > 0 and np.all(G[1, 1:] == 0)
+    assert G[1, 0] > 0 and np.all(G[1, 1:] < 0)
     assert np.all(G[2, 1:] > 0)
 
 
-def test_designs_with_too_many_satellites_are_not_simulated(main,
-                                                            monkeypatch):
+def test_designs_with_too_many_satellites_are_simulated(main, monkeypatch):
+    # the user's decision: a design with more than max_satellites
+    # satellites is simulated and keeps its measured objectives; only g1
+    # is violated
+    c = config.settings.constraints
+    seen = []
+
+    def pool_handler(x):
+        seen.append(np.array(x))
+        return [ok(2.0, 1.5, 0.01, 70), ok(1.8, 1.2, 0.02, 100)]
+
+    monkeypatch.setattr(main, "poolHandler", pool_handler)
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 10, 10, 0.5]])
+    out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
+    np.testing.assert_array_equal(seen[0], x)
+    np.testing.assert_array_equal(out["F"], [[2.0, 1.5, 0.01, 70],
+                                             [1.8, 1.2, 0.02, 100]])
+    np.testing.assert_allclose(
+        out["G"], [[70 - c.max_satellites, 2.0 - c.max_gdop,
+                    1.5 - c.max_hdop, 0.01 - c.max_dv],
+                   [100 - c.max_satellites, 1.8 - c.max_gdop,
+                    1.2 - c.max_hdop, 0.02 - c.max_dv]])
+    np.testing.assert_array_equal(out["outcome"], [0.0, 0.0])
+
+
+def test_an_empty_batch_simulates_nothing(main, monkeypatch):
     def no_pool(x):
         raise AssertionError("no design must be simulated")
 
     monkeypatch.setattr(main, "poolHandler", no_pool)
-    x = np.array([[8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
-                  [8000.0, 0.1, 50.0, 0.0, 10, 10, 0.5]])
-    out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
-    np.testing.assert_array_equal(out["F"][:, :3], config.settings.constraints.penalty)
-    np.testing.assert_array_equal(out["F"][:, 3], [70, 100])
-    # the constraint violation is the number of extra satellites
-    np.testing.assert_array_equal(
-        out["G"], [[70 - config.settings.constraints.max_satellites, 0, 0, 0],
-                   [100 - config.settings.constraints.max_satellites, 0, 0, 0]])
-    assert main.skipped_result(70) == [config.settings.constraints.penalty] * 3 + [70.0]
+    out = {}
+    main.iterationProblem()._evaluate(np.zeros((0, 7)), out)
+    assert out["F"].shape == (0, 4) and out["G"].shape == (0, 4)
+
+
+def test_coverage_gap_setting_adds_the_fifth_constraint(main, monkeypatch):
+    c = config.settings.constraints
+    assert c.max_coverage_gap is None
+    assert main.iterationProblem().n_ieq_constr == 4
+
+    monkeypatch.setattr(c, "max_coverage_gap", 0.1)
+    problem = main.iterationProblem()
+    assert (problem.n_obj, problem.n_ieq_constr) == (4, 5)
+    gdop = np.linspace(1.0, 3.0, 20)
+    gdop[:5] = np.nan
+    stats = main.evaluation.covered_stats(gdop)
+    monkeypatch.setattr(main, "poolHandler", lambda x: [
+        ok(500.0, 400.0, 0.5, 20, gap_fraction=0.25, gdop=stats,
+           hdop=stats, outcome=evaluation.Outcome.PARTIAL,
+           reason="coverage_gap"),
+        failed(9)])
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]])
+    out = problem.evaluate(x, return_as_dictionary=True)
+    assert out["G"].shape == (2, 5)
+    # the covered DOP, not the legacy 3 sigma value with the gaps
+    assert out["F"][0, :2].tolist() == [stats.mean_3std] * 2
+    np.testing.assert_allclose(out["G"][:, 4], [0.25 - 0.1, 1.0 - 0.1])
+
+
+def test_a_changed_coverage_gap_setting_is_refused(main, monkeypatch):
+    # the number of constraints is fixed when the run starts; G with
+    # another number of columns would break pymoo. It is refused before
+    # any design is simulated
+    problem = main.iterationProblem()
+    monkeypatch.setattr(config.settings.constraints, "max_coverage_gap",
+                        0.1)
+
+    def no_pool(x):
+        raise AssertionError("no design must be simulated")
+
+    monkeypatch.setattr(main, "poolHandler", no_pool)
+    out = {}
+    with pytest.raises(main.ConstraintCountError, match="started with 4"):
+        problem._evaluate(np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]]),
+                          out)
+    assert out == {}
+    assert issubclass(main.ConstraintCountError, ValueError)
 
 
 def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
@@ -224,7 +294,7 @@ def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
 
     def pool_handler(x):
         seen.append(np.array(x))
-        return [[3.0, 2.0, 0.5, 60]]
+        return [ok(3.0, 2.0, 0.5, 60)]
 
     monkeypatch.setattr(main, "poolHandler", pool_handler)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 6, 10, 0.5]])
@@ -237,7 +307,7 @@ def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
 
 def test_constraints_follow_changed_settings(main, monkeypatch):
     monkeypatch.setattr(main, "poolHandler",
-                        lambda x: [[3.0, 2.0, 0.5, 20]])
+                        lambda x: [ok(3.0, 2.0, 0.5, 20)])
     monkeypatch.setattr(config.settings.constraints, "max_gdop", 2.5)
     monkeypatch.setattr(config.settings.constraints, "max_hdop", 1.0)
     monkeypatch.setattr(config.settings.constraints, "max_dv", 0.1)
@@ -246,10 +316,11 @@ def test_constraints_follow_changed_settings(main, monkeypatch):
     F, G = main.iterationProblem().evaluate(x)
     np.testing.assert_allclose(G[0], [-10.0, 0.5, 1.0, 0.4])
 
-    # with a lower limit the same design is not simulated
+    # with a lower limit the same design is still simulated; only g1
+    # changes
     monkeypatch.setattr(config.settings.constraints, "max_satellites", 10)
     F, G = main.iterationProblem().evaluate(x)
-    np.testing.assert_allclose(G[0], [10.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(G[0], [10.0, 0.5, 1.0, 0.4])
 
 
 # ---------------------------------------------------------------------------
@@ -257,34 +328,65 @@ def test_constraints_follow_changed_settings(main, monkeypatch):
 # ---------------------------------------------------------------------------
 def test_analyses_uses_step_size_and_points(main, monkeypatch):
     fn, calls = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     monkeypatch.setattr(config.settings.simulation, "step_size", 450.0)
     monkeypatch.setattr(config.settings.simulation, "points", 123)
     design = [8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]
-    assert main.analyses(design) == [2.0, 1.0, 0.01, 20]
+    result = main.analyses(design)
+    assert evaluation.legacy_values(result, 1.0e6) == [2.0, 1.0, 0.01, 20]
     assert calls == [(design, 450.0, 123)]
 
 
-def test_analyses_gives_penalty_on_unexpected_error(main, monkeypatch,
-                                                    capsys):
+def test_analyses_gives_a_bug_on_a_python_error(main, monkeypatch, capsys):
+    # a Python exception is a bug in the program: the worker catches it
+    # (so the pool survives) and returns a BUG record with the traceback
     def broken(design, stepSize, points):
         raise ValueError("synthetic failure")
 
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", broken)
-    assert main.analyses([1, 2, 3, 4, 5, 6, 7]) == [config.settings.constraints.penalty] * 4
+    monkeypatch.setattr(main.analysis, "designEvaluation", broken)
+    result = main.analyses([1, 2, 3, 4, 5, 6, 7])
+    assert result.outcome == evaluation.Outcome.BUG
+    assert result.reason == "bug" and result.t == 30
+    assert result.message.startswith("Traceback (most recent call last)")
+    assert "ValueError: synthetic failure" in result.message
     assert "synthetic failure" in capsys.readouterr().err
+    # the record goes back through the pool, so it must pickle
+    copy = pickle.loads(pickle.dumps(result))
+    assert (copy.outcome, copy.t, copy.message) == (result.outcome, 30,
+                                                    result.message)
+
+
+def test_analyses_gives_a_propagation_failure_on_a_java_error(
+        main, monkeypatch, capsys):
+    # a Java exception outside the propagation loop (for example while the
+    # propagators are built) is a failure of the design, not a bug
+    from fakes.fake_orekit import JException
+    monkeypatch.setitem(sys.modules, "jpype",
+                        types.SimpleNamespace(JException=JException))
+
+    def broken(design, stepSize, points):
+        raise JException("synthetic Java failure")
+
+    monkeypatch.setattr(main.analysis, "designEvaluation", broken)
+    result = main.analyses([8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5])
+    assert result.outcome == evaluation.Outcome.PROPAGATION_FAILED
+    assert result.reason == "orekit_error" and result.t == 20
+    assert result.message == "JException: synthetic Java failure"
+    capsys.readouterr()
 
 
 def test_pool_created_once_with_initializer_and_reused(main, monkeypatch):
     fn, calls = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     designs = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
                         [9000.0, 0.2, 60.0, 10.0, 3, 3, 0.1]])
 
     first = main.poolHandler(designs)
     second = main.poolHandler(designs)
 
-    assert first == second == [[2.0, 1.0, 0.01, 20], [2.0, 1.0, 0.01, 9]]
+    for results in (first, second):
+        assert [evaluation.legacy_values(r, 1.0e6) for r in results] == [
+            [2.0, 1.0, 0.01, 20], [2.0, 1.0, 0.01, 9]]
     assert len(calls) == 4
     # one pool for all generations (P3)
     pools = [pool for c in main._test_contexts for pool in c.pools]
@@ -296,14 +398,19 @@ def test_pool_created_once_with_initializer_and_reused(main, monkeypatch):
     assert pool.maxtasksperchild == config.settings.parallel.max_tasks_per_child
     assert main._test_contexts[0].method in ("forkserver", "spawn")
     # the data files are checked before any worker starts
-    assert main._test_checks == [True]
+    # with the paths of the settings, passed explicitly
+    assert main._test_checks == [{
+        "data_file": config.settings.orekit.data_file,
+        "gravity_dir": config.settings.gravity.data_dir,
+        "file_pattern": config.settings.gravity.file_pattern,
+        "source": config.settings.source}]
     # the pool is closed when Python exits
     assert main._test_registered == [main.close_pool]
 
 
 def test_largest_designs_are_simulated_first(main, monkeypatch):
     fn, calls = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     # 9, 20, 36, 20 and 12 satellites
     designs = np.array([[8000.0, 0.1, 50.0, 0.0, 3, 3, 0.1],
                         [8100.0, 0.1, 50.0, 0.0, 4, 5, 0.2],
@@ -315,7 +422,7 @@ def test_largest_designs_are_simulated_first(main, monkeypatch):
     assert [c[0][0] for c in calls] == [8200.0, 8100.0, 8300.0, 8400.0,
                                        8000.0]
     # the results are in the order of the designs
-    assert [r[3] for r in results] == [9, 20, 36, 20, 12]
+    assert [r.t for r in results] == [9, 20, 36, 20, 12]
 
 
 def test_simulation_order(main):
@@ -515,45 +622,41 @@ def test_completed_generations_follows_pymoo_06_n_gen(main):
     assert main.completed_generations(run) == 120
 
 
-def count_skipped(main, monkeypatch):
-    """Counts the designs that main does not simulate (too many satellites)."""
-    skipped = []
-    original = main.skipped_result
-
-    def wrapper(t):
-        skipped.append(t)
-        return original(t)
-
-    monkeypatch.setattr(main, "skipped_result", wrapper)
-    return skipped
-
-
-def skipped_designs(skipped):
-    return sum(1 for t in skipped if t > config.settings.constraints.max_satellites)
+def large_designs(calls):
+    """The number of simulated designs with more than max_satellites
+    satellites (they are simulated like any other)."""
+    limit = config.settings.constraints.max_satellites
+    return sum(1 for design, _, _ in calls if design[4] * design[5] > limit)
 
 
 def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
     fn, calls = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
-    skipped = count_skipped(main, monkeypatch)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     target = tmp_path / "does" / "not" / "exist"
 
     run = main.main(["--generations-dir", str(target), "--cpus", "2"])
 
     # F9: the folder is made, and one file per generation is saved
     assert sorted(os.listdir(str(target))) == [
-        "evolution_1.npy", "evolution_2.npy"
+        "evaluations.jsonl", "evolution_1.npy", "evolution_2.npy",
+        "settings.yaml"
     ]
+    # one record for each evaluated design
+    with open(os.path.join(str(target), "evaluations.jsonl")) as handle:
+        records = [json.loads(line) for line in handle]
+    assert len(records) == 2 * run.pop_size
+    assert {r["outcome"] for r in records} == {"OK"}
+    # main() sets the file only for the run
+    assert main._evaluationsLog is None
     assert main.completed_generations(run) == 2
     assert run.n_gen == 3
-    # every design of both generations with at most MAX_SATELLITES
-    # satellites was simulated through the pool, and only those
-    assert len(calls) + skipped_designs(skipped) == 2 * run.pop_size
-    assert skipped_designs(skipped) > 0
+    # every design of both generations was simulated through the pool,
+    # also the designs with more than max_satellites satellites
+    assert len(calls) == 2 * run.pop_size
+    assert large_designs(calls) > 0
     # the repair rounded s and p before the simulation
     for design, _, _ in calls:
         assert design[4] == round(design[4]) and design[5] == round(design[5])
-        assert design[4] * design[5] <= config.settings.constraints.max_satellites
     pools = [pool for c in main._test_contexts for pool in c.pools]
     assert len(pools) == 1 and pools[0].processes == 2
     # the pool is stopped at the end of the run
@@ -569,7 +672,7 @@ def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
 def test_main_prints_completed_generations(main, monkeypatch, tmp_path,
                                            capsys):
     fn, _ = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     main.main(["--generations-dir", str(tmp_path)])
     numbers = [line.strip() for line in capsys.readouterr().out.splitlines()
                if line.strip()]
@@ -578,7 +681,7 @@ def test_main_prints_completed_generations(main, monkeypatch, tmp_path,
 
 def test_main_existing_dir_is_kept(main, monkeypatch, tmp_path):
     fn, _ = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     (tmp_path / "keep.txt").write_text("synthetic")
     main.main(["--generations-dir", str(tmp_path)])
     assert (tmp_path / "keep.txt").exists()
@@ -587,8 +690,7 @@ def test_main_existing_dir_is_kept(main, monkeypatch, tmp_path):
 
 def test_main_resume(main, monkeypatch, tmp_path):
     fn, calls = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
-    skipped = count_skipped(main, monkeypatch)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
 
     run = main.new_run()
     run.max_gen = 4
@@ -597,15 +699,19 @@ def test_main_resume(main, monkeypatch, tmp_path):
     path = main.save_generation(run, str(tmp_path))
     assert os.path.basename(path) == "evolution_2.npy"
     del calls[:]
-    del skipped[:]
 
     out = tmp_path / "resumed"
     resumed = main.main(["--resume", path, "--generations-dir", str(out)])
     assert main.completed_generations(resumed) == 4
+    # the generation file has no stored settings (as in a run from before
+    # the settings were stored), so none is copied
     assert sorted(os.listdir(str(out))) == [
-        "evolution_3.npy", "evolution_4.npy"
+        "evaluations.jsonl", "evolution_3.npy", "evolution_4.npy"
     ]
-    assert len(calls) + skipped_designs(skipped) == 2 * run.pop_size
+    # main() asks pymoo for the algorithm also in a resumed run, so the
+    # records have the generation number
+    assert resumed.problem.requires_kwargs is True
+    assert len(calls) == 2 * run.pop_size
 
 
 def write_pymoo04_file(path, monkeypatch):
@@ -655,7 +761,7 @@ def test_resume_from_pymoo04_file_fails_before_the_pool(main, tmp_path,
 
 def test_load_run_reads_new_file(main, tmp_path, monkeypatch):
     fn, _ = fake_results()
-    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     run = main.new_run()
     run.next()
     path = main.save_generation(run, str(tmp_path))
@@ -718,8 +824,11 @@ def test_script_run_saves_files_that_name_module_main(tmp_path):
         "    Pool = Pool\n"
         "multiprocessing.get_context = lambda method: Context()\n"
         "import analysis, orekit_setup\n"
-        "analysis.constellationAnalysis = lambda d, s, p: [1.0, 1.0, 0.0, 9]\n"
-        "orekit_setup.check_data_files = lambda: None\n"
+        "import evaluation\n"
+        "analysis.designEvaluation = lambda d, s, p: evaluation.EvalResult("
+        "evaluation.Outcome.OK, 'ok', 9, gdop_3sigma=1.0, hdop_3sigma=1.0, "
+        "mean_dv=0.0)\n"
+        "orekit_setup.check_data_files = lambda **paths: None\n"
         "sys.argv = ['main.py', '--generations-dir', %(out)r, '--cpus', '1']\n"
         "runpy.run_path(%(main)r, run_name='__main__')\n"
         "print(sorted(m for m in sys.modules if m in ('main', 'orekit')))\n"
@@ -765,7 +874,8 @@ def real_main(monkeypatch):
         gdop = 1.0 + a / 10000.0 + 4.0 * e + 0.01 * np.abs(i - 45.0)
         hdop = 0.5 + 0.5 * gdop - 0.002 * aop / 3.6 + 0.1 * f
         deltav = 0.2 * e + 0.00001 * a
-        return np.column_stack([gdop, hdop, deltav, s * p]).tolist()
+        return rows_to_results(
+            np.column_stack([gdop, hdop, deltav, s * p]).tolist())
 
     def no_pool(*args, **kwargs):
         raise AssertionError("the real pool must not be used")
@@ -890,13 +1000,15 @@ def test_real_pymoo_run_save_load_and_resume(real_main, tmp_path):
 
     evaluated = real_main._test_evaluated
     # the first population has 200 designs; each later one has the 200
-    # offspring of the generation. Only the designs with at most
-    # MAX_SATELLITES satellites go to the simulation
+    # offspring of the generation. Every design goes to the simulation,
+    # also a design with more than max_satellites satellites
     assert len(evaluated) == 3
-    assert all(0 < len(X) < 200 for X in evaluated)
+    assert all(len(X) == 200 for X in evaluated)
     for X in evaluated:
         _check_population(problem, X)
-        assert np.all(X[:, 4] * X[:, 5] <= config.settings.constraints.max_satellites)
+    assert np.any(np.concatenate(evaluated)[:, 4] *
+                  np.concatenate(evaluated)[:, 5] >
+                  config.settings.constraints.max_satellites)
     for X in (run.pop.get("X"), run.da.get("X")):
         _check_population(problem, X)
     # the integer variables take more than one value
@@ -981,3 +1093,494 @@ def test_real_pymoo_termination_semantics(real_main):
     # the one before it and stopped)
     drift = [front + 0.0004 * k for k in range(200)]
     assert _updates_until_stop(real_main.build_termination(), drift) is None
+
+
+# ---------------------------------------------------------------------------
+# explicit parameters: main reads the settings and passes them down
+# ---------------------------------------------------------------------------
+def test_evaluate_gives_the_penalty_to_failed_designs(main, monkeypatch):
+    monkeypatch.setattr(config.settings.constraints, "penalty", 3.0e5)
+    monkeypatch.setattr(main, "poolHandler", lambda x: [failed(20)])
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]])
+    F, G = main.iterationProblem().evaluate(x)
+    np.testing.assert_array_equal(F[0], [3.0e5] * 4)
+
+
+# ---------------------------------------------------------------------------
+# Phase A: BUG results stop the run, records of each evaluation
+# ---------------------------------------------------------------------------
+def test_a_bug_stops_the_evaluation_before_pymoo_stores_anything(
+        main, monkeypatch):
+    monkeypatch.setattr(main, "poolHandler", lambda x: [
+        ok(3.0, 2.0, 0.5, 20), bug(9, "Traceback: synthetic bug")])
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]])
+    out = {"F": None, "G": None}
+    with pytest.raises(main.EvaluationBugError,
+                       match="Traceback: synthetic bug") as caught:
+        main.iterationProblem()._evaluate(x, out)
+    assert out == {"F": None, "G": None}
+    assert [r.t for r in caught.value.results] == [9]
+    assert "--resume" in str(caught.value)
+
+
+def test_a_bug_stops_the_run_before_the_generation_is_saved(
+        main, monkeypatch, tmp_path):
+    # the generation with the bug is not saved, so --resume repeats it
+    calls = []
+
+    def pool_handler(x):
+        calls.append(len(x))
+        results = [ok(3.0, 2.0, 0.5, 9) for _ in x]
+        if len(calls) == 2:
+            results[0] = bug(9)
+        return results
+
+    monkeypatch.setattr(main, "poolHandler", pool_handler)
+    run = main.new_run()
+    with pytest.raises(main.EvaluationBugError):
+        main.run_optimisation(run, str(tmp_path))
+    assert len(calls) == 2
+    assert sorted(os.listdir(str(tmp_path))) == ["evolution_1.npy"]
+
+
+def test_evaluate_writes_one_record_per_design(main, monkeypatch, tmp_path):
+    log = tmp_path / "evaluations.jsonl"
+    monkeypatch.setattr(main, "_evaluationsLog", str(log))
+    monkeypatch.setattr(main, "poolHandler", lambda x: [
+        ok(3.0, 2.0, float("nan"), 20, outcome=evaluation.Outcome.PARTIAL,
+           reason="nan_dv", dv=(0.1, float("nan")), n_nan_dv=1),
+        ok(2.0, 1.0, 0.25, 70), bug(9)])
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]])
+    algorithm = types.SimpleNamespace(n_iter=7)
+    with pytest.raises(main.EvaluationBugError):
+        main.iterationProblem()._evaluate(x, {}, algorithm=algorithm)
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    # the records are written before the bug stops the evaluation
+    assert [r["outcome"] for r in records] == ["PARTIAL", "OK", "BUG"]
+    assert [r["generation"] for r in records] == [7, 7, 7]
+    assert records[0]["x"] == x[0].tolist()
+    # NaN is null
+    assert records[0]["mean_dv"] is None and records[0]["dv"] == [0.1, None]
+    assert records[1]["t"] == 70
+
+
+def test_evaluate_writes_no_records_without_a_log(main, monkeypatch,
+                                                  tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "poolHandler",
+                        lambda x: [ok(3.0, 2.0, 0.5, 20)])
+    assert main._evaluationsLog is None
+    main.iterationProblem().evaluate(
+        np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]]))
+    assert os.listdir(str(tmp_path)) == []
+
+
+def test_evaluate_stores_the_extras(main, monkeypatch):
+    monkeypatch.setattr(main, "poolHandler", lambda x: [
+        ok(3.0, 2.0, 0.5, 20, outcome=evaluation.Outcome.PARTIAL,
+           reason="coverage_gap", gap_fraction=0.25), failed(9)])
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]])
+    out = {}
+    main.iterationProblem()._evaluate(x, out)
+    np.testing.assert_array_equal(out["outcome"], [1.0, 20.0])
+    np.testing.assert_array_equal(out["gap_fraction"], [0.25, np.nan])
+    np.testing.assert_array_equal(out["n_nan_dv"], [0.0, 0.0])
+
+
+# ---------------------------------------------------------------------------
+# the settings stored with the run (settings.yaml in the generations folder)
+# ---------------------------------------------------------------------------
+def settings_file(path, changes=None):
+    """A synthetic settings file: config.yaml with {"section.key": value}
+    changed. dump_settings writes the paths absolute, so the file can be
+    in any folder."""
+    values = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    for key, value in (changes or {}).items():
+        node = values
+        *sections, name = key.split(".")
+        for section in sections:
+            node = getattr(node, section)
+        setattr(node, name, value)
+    return config.dump_settings(values, str(path))
+
+
+def start_from_defaults():
+    """The settings of a new process without --config: config.yaml."""
+    config.load(config.DEFAULT_CONFIG_FILE)
+    os.environ.pop(config.CONFIG_ENV)
+
+
+def recording_results(main, monkeypatch):
+    """A fake simulation that records the max_gdop of the shared settings
+    while the run goes on."""
+    seen = []
+
+    def analysis_fn(design, stepSize, points):
+        seen.append(config.settings.constraints.max_gdop)
+        s, p = int(round(design[4])), int(round(design[5]))
+        return ok(2.0, 1.0, 0.01, s * p)
+
+    monkeypatch.setattr(main.analysis, "designEvaluation", analysis_fn)
+    return seen
+
+
+def test_parse_args_tells_which_options_were_given(main):
+    assert main.parse_args([]).given == set()
+    assert main.parse_args(["--cpus", "2"]).given == {"cpus"}
+    assert main.parse_args(["--generations-dir", "x", "--cpus", "2"]).given \
+        == {"generations_dir", "cpus"}
+
+
+def test_new_run_stores_its_settings(main, monkeypatch, tmp_path):
+    # main() reads config.yaml, which has no satellite limit
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+    recording_results(main, monkeypatch)
+    target = tmp_path / "run"
+    main.main(["--generations-dir", str(target), "--cpus", "2"])
+
+    path = str(target / "settings.yaml")
+    stored = config.read_settings(path)
+    default = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    # the stored settings are those of config.yaml, with the folder that
+    # the run really used. --cpus does not change a result, so it is not
+    # stored
+    assert config.diff_settings(default, stored) == [
+        ("optimiser.generations_dir", default.optimiser.generations_dir,
+         str(target))]
+    assert stored.parallel.cpus == default.parallel.cpus
+    assert "# source: %s\n" % config.DEFAULT_CONFIG_FILE in open(path).read()
+    # the run (and its worker processes) use the stored file
+    assert config.settings.source == path
+    assert os.environ[config.CONFIG_ENV] == path
+
+
+def test_new_run_stores_the_settings_of_the_config_option(main, monkeypatch,
+                                                          tmp_path):
+    seen = recording_results(main, monkeypatch)
+    live = settings_file(tmp_path / "live.yaml",
+                         {"constraints.max_gdop": 7.0})
+    target = tmp_path / "run"
+    main.main(["--config", live, "--generations-dir", str(target)])
+    stored = config.read_settings(str(target / "settings.yaml"))
+    assert stored.constraints.max_gdop == 7.0
+    assert set(seen) == {7.0}
+    assert "# source: %s\n" % live in open(
+        str(target / "settings.yaml")).read()
+
+
+def remove_generations(folder):
+    """Removes the saved generations of a run, as if it had stopped in
+    its first generation."""
+    for name in os.listdir(str(folder)):
+        if name.startswith("evolution_"):
+            os.remove(str(folder / name))
+
+
+def test_new_run_in_a_folder_of_the_same_settings(main, monkeypatch,
+                                                  tmp_path):
+    # main() reads config.yaml, which has no satellite limit
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+    # a folder with the same settings and no saved generation (a run that
+    # stopped in its first generation) can take a new run
+    recording_results(main, monkeypatch)
+    main.main(["--generations-dir", str(tmp_path)])
+    remove_generations(tmp_path)
+    before = (tmp_path / "settings.yaml").read_bytes()
+    start_from_defaults()
+    main.main(["--generations-dir", str(tmp_path), "--cpus", "3"])
+    # the file is kept as it is
+    assert (tmp_path / "settings.yaml").read_bytes() == before
+    assert (tmp_path / "evolution_1.npy").exists()
+
+
+def test_new_run_in_a_folder_with_saved_generations_stops(main, monkeypatch,
+                                                          tmp_path):
+    # a second new run in the same folder would overwrite evolution_1.npy
+    # and the later files of the first run, also with the same settings
+    recording_results(main, monkeypatch)
+    main.main(["--generations-dir", str(tmp_path)])
+    before = {name: (tmp_path / name).read_bytes()
+              for name in os.listdir(str(tmp_path))}
+    del main._test_contexts[:]
+    start_from_defaults()
+    with pytest.raises(main.RunExistsError, match="--resume") as info:
+        main.main(["--generations-dir", str(tmp_path)])
+    assert str(tmp_path) in str(info.value)
+    # nothing in the folder changed, and no pool was made
+    assert {name: (tmp_path / name).read_bytes()
+            for name in os.listdir(str(tmp_path))} == before
+    assert main._test_contexts == []
+
+
+def test_new_run_in_the_folder_of_another_run_stops(main, monkeypatch,
+                                                    tmp_path):
+    recording_results(main, monkeypatch)
+    main.main(["--generations-dir", str(tmp_path)])
+    # (with saved generations, RunExistsError would stop it first)
+    remove_generations(tmp_path)
+    before = {name: (tmp_path / name).read_bytes()
+              for name in os.listdir(str(tmp_path))}
+    del main._test_contexts[:]
+
+    start_from_defaults()
+    other = settings_file(tmp_path.parent / "other.yaml",
+                          {"constraints.max_gdop": 7.0})
+    with pytest.raises(main.SettingsMismatchError) as info:
+        main.main(["--config", other, "--generations-dir", str(tmp_path)])
+    message = str(info.value)
+    assert str(tmp_path / "settings.yaml") in message
+    assert ("constraints.max_gdop: 10.0 in the folder, 7.0 in this run"
+            in message)
+    # nothing in the folder changed, and no pool was made
+    assert {name: (tmp_path / name).read_bytes()
+            for name in os.listdir(str(tmp_path))} == before
+    assert main._test_contexts == []
+
+
+def stored_run(main, monkeypatch, tmp_path, changes):
+    """A run of two generations in tmp_path/run with the settings of
+    config.yaml and `changes`. The shared settings are then those of
+    config.yaml again, as in a new process."""
+    recording_results(main, monkeypatch)
+    folder = tmp_path / "run"
+    main.main(["--config", settings_file(tmp_path / "first.yaml", changes),
+               "--generations-dir", str(folder)])
+    start_from_defaults()
+    del main._test_contexts[:]
+    return folder
+
+
+def test_resume_uses_the_stored_settings(main, monkeypatch, tmp_path,
+                                         capsys):
+    folder = stored_run(main, monkeypatch, tmp_path,
+                        {"constraints.max_gdop": 7.0, "parallel.cpus": 3})
+    stored = (folder / "settings.yaml").read_bytes()
+    records = len((folder / "evaluations.jsonl").read_text().splitlines())
+    capsys.readouterr()
+    seen = recording_results(main, monkeypatch)
+
+    run = main.main(["--resume", str(folder / "evolution_1.npy")])
+
+    # generation 2 is made again with the stored settings
+    assert main.completed_generations(run) == 2
+    assert seen and set(seen) == {7.0}
+    assert config.settings.constraints.max_gdop == 7.0
+    # the worker processes read the stored file
+    assert os.environ[config.CONFIG_ENV] == str(folder / "settings.yaml")
+    # the options that were not given come from the stored run: the
+    # folder of the file, and the number of workers of the run
+    pools = [pool for c in main._test_contexts for pool in c.pools]
+    assert [pool.processes for pool in pools] == [3]
+    assert len((folder / "evaluations.jsonl").read_text().splitlines()) > (
+        records)
+    assert (folder / "settings.yaml").read_bytes() == stored
+    # the differences from config.yaml are printed, key by key
+    err = capsys.readouterr().err
+    assert "These differ from %s" % config.DEFAULT_CONFIG_FILE in err
+    assert "constraints.max_gdop: 7.0 in the run, 10.0 in the settings file" \
+        in err
+    assert "parallel.cpus: 3 in the run, %d in the settings file" % (
+        config.read_settings(config.DEFAULT_CONFIG_FILE).parallel.cpus) in err
+
+
+def test_resume_prints_only_the_keys_that_differ(main, monkeypatch,
+                                                tmp_path, capsys):
+    folder = stored_run(main, monkeypatch, tmp_path, {})
+    capsys.readouterr()
+    main.main(["--resume", str(folder / "evolution_1.npy")])
+    lines = [line.strip() for line in capsys.readouterr().err.splitlines()
+             if " in the run, " in line]
+    # the run used --generations-dir, so only its folder differs from
+    # config.yaml
+    default = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    assert lines == ["optimiser.generations_dir: %r in the run, %r in the "
+                     "settings file" % (str(folder),
+                                        default.optimiser.generations_dir)]
+
+
+def test_resume_prints_nothing_without_differences(main, monkeypatch,
+                                                   tmp_path, capsys):
+    recording_results(main, monkeypatch)
+    folder = tmp_path / "run"
+    live = settings_file(tmp_path / "live.yaml",
+                         {"optimiser.generations_dir": str(folder)})
+    main.main(["--config", live])
+    start_from_defaults()
+    capsys.readouterr()
+    main.main(["--config", live, "--resume", str(folder / "evolution_1.npy")])
+    err = capsys.readouterr().err
+    assert "differ" not in err and "WARNING" not in err
+
+
+def test_resume_compares_with_the_config_option(main, monkeypatch, tmp_path,
+                                                capsys):
+    folder = stored_run(main, monkeypatch, tmp_path,
+                        {"constraints.max_gdop": 7.0})
+    live = settings_file(tmp_path / "live.yaml",
+                         {"constraints.max_gdop": 12.0})
+    capsys.readouterr()
+    seen = recording_results(main, monkeypatch)
+    main.main(["--config", live, "--resume", str(folder / "evolution_1.npy")])
+    # the stored value still wins
+    assert set(seen) == {7.0}
+    err = capsys.readouterr().err
+    assert "These differ from %s" % live in err
+    assert "constraints.max_gdop: 7.0 in the run, 12.0 in the settings file" \
+        in err
+
+
+def test_resume_options_on_the_command_line_win(main, monkeypatch, tmp_path):
+    folder = stored_run(main, monkeypatch, tmp_path, {"parallel.cpus": 3})
+    out = tmp_path / "continued"
+    seen = recording_results(main, monkeypatch)
+    main.main(["--resume", str(folder / "evolution_1.npy"),
+               "--generations-dir", str(out), "--cpus", "5"])
+    pools = [pool for c in main._test_contexts for pool in c.pools]
+    assert [pool.processes for pool in pools] == [5]
+    assert seen
+    # the settings go with the run to the new folder, with the new folder
+    # as optimiser.generations_dir
+    assert sorted(os.listdir(str(out))) == [
+        "evaluations.jsonl", "evolution_2.npy", "settings.yaml"]
+    old = config.read_settings(str(folder / "settings.yaml"))
+    new = config.read_settings(str(out / "settings.yaml"))
+    assert config.diff_settings(old, new) == [
+        ("optimiser.generations_dir", str(folder), str(out))]
+    assert os.environ[config.CONFIG_ENV] == str(out / "settings.yaml")
+
+    # a resume from the new folder finds them
+    start_from_defaults()
+    del main._test_contexts[:]
+    main.main(["--resume", str(out / "evolution_2.npy")])
+    assert config.settings.parallel.cpus == 3
+    assert config.settings.source == str(out / "settings.yaml")
+
+
+def test_resume_into_the_folder_of_another_run_stops(main, monkeypatch,
+                                                     tmp_path):
+    folder = stored_run(main, monkeypatch, tmp_path,
+                        {"constraints.max_gdop": 7.0})
+    other = tmp_path / "other"
+    other.mkdir()
+    settings_file(other / "settings.yaml")
+    with pytest.raises(main.SettingsMismatchError,
+                       match="constraints.max_gdop: 10.0 in the folder, "
+                       "7.0 in this run"):
+        main.main(["--resume", str(folder / "evolution_1.npy"),
+                   "--generations-dir", str(other)])
+    assert os.listdir(str(other)) == ["settings.yaml"]
+    assert main._test_contexts == []
+
+
+def test_resume_without_stored_settings_warns(main, monkeypatch, tmp_path,
+                                              capsys):
+    # a generation file of a run from before the settings were stored
+    seen = recording_results(main, monkeypatch)
+    run = main.new_run()
+    run.next()
+    path = main.save_generation(run, str(tmp_path))
+    monkeypatch.setattr(config.settings.constraints, "max_gdop", 9.0)
+    capsys.readouterr()
+    del seen[:]
+
+    main.main(["--resume", path, "--generations-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert "WARNING: %s does not exist" % (tmp_path / "settings.yaml") in err
+    # the current settings are used, and no file is made
+    assert set(seen) == {9.0}
+    assert not (tmp_path / "settings.yaml").exists()
+    assert config.CONFIG_ENV not in os.environ
+
+
+def test_resume_with_another_constraint_count_stops_before_the_pool(
+        main, monkeypatch, tmp_path, capsys):
+    # a run from before the settings were stored (4 constraints), resumed
+    # after max_coverage_gap was set in the settings file: main() stops
+    # before the pool is made, before any design is simulated and before
+    # any record is written
+    recording_results(main, monkeypatch)
+    run = main.new_run()
+    run.next()
+    path = main.save_generation(run, str(tmp_path))
+    seen = recording_results(main, monkeypatch)
+    monkeypatch.setattr(config.settings.constraints, "max_coverage_gap",
+                        0.01)
+    del main._test_contexts[:]
+    with pytest.raises(main.ConstraintCountError,
+                       match="give 5 constraints, but this run was "
+                       "started with 4"):
+        main.main(["--resume", path, "--generations-dir", str(tmp_path)])
+    assert seen == []
+    assert main._test_contexts == []
+    assert not (tmp_path / "evaluations.jsonl").exists()
+
+
+def test_each_main_call_writes_its_own_session(main, monkeypatch, tmp_path):
+    # a resume from generation 1 evaluates generation 2 again; the records
+    # of the two attempts have different sessions
+    folder = stored_run(main, monkeypatch, tmp_path, {})
+    main.main(["--resume", str(folder / "evolution_1.npy")])
+    records = [json.loads(line) for line in
+               (folder / "evaluations.jsonl").read_text().splitlines()]
+    sessions = [r["session"] for r in records]
+    assert all(sessions)
+    # the records of the first run, then those of the resume
+    first, second = sorted(set(sessions), key=sessions.index)
+    assert sessions == [first] * sessions.count(first) + [second] * (
+        sessions.count(second))
+    assert sessions.count(second) < sessions.count(first)
+    # the session is cleared again after main()
+    assert (main._evaluationsLog, main._evaluationsSession) == (None, None)
+
+
+def test_new_session_names_the_time_and_the_process():
+    import main as module
+    name = module.new_session()
+    stamp, pid = name.rsplit("-", 1)
+    assert pid == str(os.getpid())
+    assert stamp.endswith("Z") and "T" in stamp
+
+
+# ---------------------------------------------------------------------------
+# constraints.max_satellites None (the default of config.yaml)
+# ---------------------------------------------------------------------------
+def test_problem_without_a_satellite_limit(main, monkeypatch):
+    c = config.settings.constraints
+    monkeypatch.setattr(c, "max_satellites", None)
+    problem = main.iterationProblem()
+    assert (problem.n_obj, problem.n_ieq_constr) == (4, 3)
+    monkeypatch.setattr(main, "poolHandler", lambda x: [
+        ok(2.0, 1.0, 0.05, 100), ok(3.0, 1.5, 0.08, 9)])
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 10, 10, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]])
+    out = problem.evaluate(x, return_as_dictionary=True)
+    # both designs are feasible, also the one with 100 satellites; the
+    # number of satellites is still the 4th objective
+    assert out["G"].shape == (2, 3)
+    assert (out["G"] <= 0).all()
+    assert out["F"][:, 3].tolist() == [100, 9]
+    # with a coverage gap limit, g5 is the last of 4 columns
+    monkeypatch.setattr(c, "max_coverage_gap", 0.1)
+    assert main.iterationProblem().n_ieq_constr == 4
+
+
+def test_resume_with_another_satellite_limit_is_refused(main, monkeypatch):
+    # a run made with the limit of 60 has 4 constraints; settings without
+    # the limit give 3, so the run is refused before any design is
+    # simulated
+    problem = main.iterationProblem()
+    assert problem.n_ieq_constr == 4
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+
+    def pool(x):
+        raise AssertionError("no design must be simulated")
+    monkeypatch.setattr(main, "poolHandler", pool)
+    with pytest.raises(main.ConstraintCountError,
+                       match="give 3 constraints, but this run was "
+                             "started with 4"):
+        problem.evaluate(np.array([[8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]]),
+                         return_as_dictionary=True)

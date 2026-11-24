@@ -1,5 +1,6 @@
 """Tests for propagator.py with a fake Orekit 13 / orekit-jpype (no JVM)."""
 import math
+import types
 
 import pytest
 
@@ -41,13 +42,13 @@ def test_uses_dormand_prince_with_config_tolerances(world, monkeypatch):
     # F4: adaptive integrator, no fixed step Runge-Kutta
     from propagator import satellite
     from org.orekit.orbits import OrbitType
-    monkeypatch.setattr(config.settings.integrator, "position_tolerance", 5.0)
-    monkeypatch.setattr(config.settings.integrator, "min_step", 0.01)
-    monkeypatch.setattr(config.settings.integrator, "max_step", 300.0)
+    integrator_settings = types.SimpleNamespace(position_tolerance=5.0,
+                                                min_step=0.01, max_step=300.0)
 
     Moon = _moon()
     orbit = _orbit(Moon)
-    sat = satellite(orbit, Moon, 250.0, object())
+    sat = satellite(orbit, Moon, 250.0, object(),
+                    integrator=integrator_settings)
 
     assert world.instances("ClassicalRungeKuttaIntegrator") == []
     integrators = world.instances("DormandPrince853Integrator")
@@ -225,3 +226,49 @@ def test_tolerance_rows_are_java_arrays(world):
         assert isinstance(row, jpype.JArray)
         assert row.component is jpype.JDouble
     assert sat.initialState.getOrbit().getA() == 8000.0e3
+
+
+def test_all_settings_are_arguments(world, monkeypatch):
+    # with every value given, satellite() and the orekit_setup functions it
+    # calls do not read the settings
+    import orekit_setup
+    import propagator
+    from propagator import satellite
+    from fakes.no_settings import forbid_settings
+    Moon = _moon()
+    orbit = _orbit(Moon)
+    integrator = types.SimpleNamespace(position_tolerance=2.0, min_step=0.5,
+                                       max_step=120.0)
+    events = types.SimpleNamespace(eclipse_max_check=30.0,
+                                   eclipse_threshold=1.0e-4,
+                                   eclipse_max_iterations=9,
+                                   crash_min_check=2.0, crash_threshold=0.5)
+    forbid_settings(monkeypatch, propagator, orekit_setup)
+
+    sat = satellite(orbit, Moon, 99.0, object(), integrator=integrator,
+                    srpArea=1.5, srpCr=1.2, events=events)
+
+    assert sat.integrator.minStep == 0.5
+    assert sat.integrator.maxStep == 120.0
+    assert world.calls_to("ToleranceProvider.getTolerances")[0].args[0] == 2.0
+    srp = sat.propagator.force_models[-1]
+    assert srp.spacecraft.crossSection == 1.5
+    assert srp.spacecraft.cr == 1.2
+    detection = srp.lightFluxModel.getEventDetectionSettings()
+    assert (detection.maxCheck, detection.threshold, detection.maxIter) == (
+        30.0, 1.0e-4, 9)
+    detector = sat.propagator.event_detectors[0]
+    assert detector.threshold == 0.5
+
+
+def test_settings_are_the_default(world):
+    # old callers without the new arguments get the values of the settings
+    from propagator import satellite
+    Moon = _moon()
+    sat = satellite(_orbit(Moon), Moon, 250.0, object())
+    assert sat.integrator.minStep == config.settings.integrator.min_step
+    srp = sat.propagator.force_models[-1]
+    assert srp.spacecraft.crossSection == config.settings.satellite.srp_area
+    assert srp.spacecraft.cr == config.settings.satellite.srp_cr
+    detector = sat.propagator.event_detectors[0]
+    assert detector.threshold == config.settings.events.crash_threshold

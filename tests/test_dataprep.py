@@ -183,7 +183,8 @@ def test_pbi_is_not_pareto_monotone_in_general():
 # ---------------------------------------------------------------------------
 # filters (M2, M3) and duplicates
 # ---------------------------------------------------------------------------
-def test_filters_keep_designs_within_limits_only():
+def test_filters_keep_designs_within_limits_only(monkeypatch):
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
     ok = [3.0, 1.5, 0.02, 24.0]
     rows = {
         1.0: ok,                                         # kept
@@ -499,3 +500,146 @@ def test_is_pymoo04_error_cases():
         "Can't get attribute 'X' on <module 'pymoo.util.misc' from 'f.py'>"))
     assert not dataPrep._is_pymoo04_error(AttributeError("something else"))
     assert not dataPrep._is_pymoo04_error(ValueError("pymoo.model"))
+
+
+# ---------------------------------------------------------------------------
+# explicit parameters: the limits are arguments, read once by main()
+# ---------------------------------------------------------------------------
+def test_design_limits_from_settings():
+    s = config.settings
+    assert dataPrep.design_limits(s) == {
+        "max_gdop": s.constraints.max_gdop,
+        "max_hdop": s.constraints.max_hdop,
+        "max_dv": s.results.max_dv,
+        "max_satellites": s.constraints.max_satellites,
+    }
+
+
+def test_design_limits_take_max_dv_from_the_results_settings(tmp_path):
+    run = config.read_settings(stored_settings(tmp_path, 4.0, 0.05))
+    limits = dataPrep.design_limits(run, config.settings)
+    assert limits["max_gdop"] == 4.0
+    assert limits["max_dv"] == config.settings.results.max_dv
+    assert dataPrep.design_limits(run)["max_dv"] == 0.05
+
+
+def test_filter_designs_takes_the_limits(monkeypatch):
+    from fakes.no_settings import forbid_settings
+    forbid_settings(monkeypatch, dataPrep)
+    rows = {
+        1.0: [2.0, 1.0, 0.1, 10.0],    # kept: on every limit
+        2.0: [2.1, 1.0, 0.1, 10.0],    # GDoP too high
+        3.0: [2.0, 1.1, 0.1, 10.0],    # HDoP too high
+        4.0: [2.0, 1.0, 0.11, 10.0],   # dV too high
+        5.0: [2.0, 1.0, 0.1, 11.0],    # too many satellites
+    }
+    df = frame([design(f, x=[a, 0, 0, 0, 3, 3, 0]) for a, f in rows.items()])
+    kept = dataPrep.filter_designs(df, max_gdop=2.0, max_hdop=1.0,
+                                   max_dv=0.1, max_satellites=10)
+    assert list(kept['a']) == [1.0]
+    limits = {"max_gdop": 2.0, "max_hdop": 1.0, "max_dv": 0.1,
+              "max_satellites": 10}
+    results = dataPrep.build_results(df, [0.25] * 4, 5.0, limits)
+    assert list(results['a']) == [1.0]
+
+
+def test_main_reads_the_settings_once_and_passes_them(monkeypatch, tmp_path):
+    seen = []
+    designs = frame([design([3.0, 1.5, 0.02, 24.0])])
+    monkeypatch.setattr(dataPrep, "load_generations",
+                        lambda folder, first, last: designs)
+
+    def spy(df, weights=None, theta=None, limits=None):
+        seen.append((weights, theta, limits))
+        return df.assign(Decomp=0.0)
+
+    monkeypatch.setattr(dataPrep, "build_results", spy)
+    # a folder without stored settings: the limits of the settings file
+    dataPrep.main(["--output", str(tmp_path / "results.csv"),
+                   "--generations-dir", str(tmp_path)])
+    s = config.settings
+    assert seen == [(s.results.weights, s.results.theta,
+                     dataPrep.design_limits(s))]
+
+
+def stored_settings(folder, max_gdop, max_dv):
+    """Writes synthetic settings of a run, as main.py stores them."""
+    values = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    values.constraints.max_gdop = max_gdop
+    values.results.max_dv = max_dv
+    return config.dump_settings(values, str(folder / "settings.yaml"))
+
+
+def spy_on_limits(monkeypatch):
+    seen = []
+    designs = frame([design([3.0, 1.5, 0.02, 24.0])])
+    monkeypatch.setattr(dataPrep, "load_generations",
+                        lambda folder, first, last: designs)
+
+    def spy(df, weights=None, theta=None, limits=None):
+        seen.append((weights, theta, limits))
+        return df.assign(Decomp=0.0)
+
+    monkeypatch.setattr(dataPrep, "build_results", spy)
+    return seen
+
+
+def test_main_takes_the_limits_stored_with_the_run(monkeypatch, tmp_path,
+                                                   capsys):
+    seen = spy_on_limits(monkeypatch)
+    path = stored_settings(tmp_path, 4.0, 0.05)
+    dataPrep.main(["--generations-dir", str(tmp_path),
+                   "--output", str(tmp_path / "results.csv")])
+    s = config.settings
+    # the constraint limits of the run; the whole results section (the
+    # weights, theta and max_dv) of the settings file
+    assert seen == [(s.results.weights, s.results.theta,
+                     dataPrep.design_limits(config.read_settings(path), s))]
+    assert seen[0][2]["max_gdop"] == 4.0
+    assert seen[0][2]["max_dv"] == s.results.max_dv != 0.05
+    assert path in capsys.readouterr().out
+    # the shared settings did not change
+    assert s.constraints.max_gdop == 10.0
+
+
+def test_main_config_option_wins_over_the_stored_settings(monkeypatch,
+                                                          tmp_path):
+    seen = spy_on_limits(monkeypatch)
+    stored_settings(tmp_path, 4.0, 0.05)
+    live = tmp_path / "live"
+    live.mkdir()
+    path = stored_settings(live, 6.0, 0.08)
+    dataPrep.main(["--config", path, "--generations-dir", str(tmp_path),
+                   "--output", str(tmp_path / "results.csv")])
+    assert seen[0][2]["max_gdop"] == 6.0 and seen[0][2]["max_dv"] == 0.08
+
+
+def test_limit_settings(tmp_path):
+    assert dataPrep.limit_settings(str(tmp_path)) is config.settings
+    path = stored_settings(tmp_path, 4.0, 0.05)
+    assert dataPrep.limit_settings(str(tmp_path)).source == path
+    assert dataPrep.limit_settings(str(tmp_path), "x.yaml") is (
+        config.settings)
+
+
+# ---------------------------------------------------------------------------
+# constraints.max_satellites None: no limit on the number of satellites
+# ---------------------------------------------------------------------------
+def test_filter_without_a_satellite_limit_keeps_large_designs(monkeypatch):
+    df = frame([design([3.0, 1.5, 0.02, 24.0], x=[1.0, 0, 0, 0, 3, 3, 0]),
+                design([3.0, 1.5, 0.02, 100.0], x=[2.0, 0, 0, 0, 10, 10, 0])])
+    kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
+                                   max_dv=0.1, max_satellites=None)
+    assert sorted(kept['T']) == [24.0, 100.0]
+    kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
+                                   max_dv=0.1, max_satellites=60)
+    assert sorted(kept['T']) == [24.0]
+    # without the argument, the limit comes from the settings
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+    kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
+                                   max_dv=0.1)
+    assert sorted(kept['T']) == [24.0, 100.0]
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
+    kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
+                                   max_dv=0.1)
+    assert sorted(kept['T']) == [24.0]

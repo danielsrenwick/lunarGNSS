@@ -60,10 +60,13 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# the default run uses only synthetic data. The tests marked shipped_data
-# check the real data files in the repository (for example the lunar gravity
-# field in data/); run them with:  uv run pytest -m shipped_data
+# the default run uses only synthetic data and fakes. The tests marked
+# shipped_data check the real data files in the repository (for example the
+# lunar gravity field in data/); run them with:  uv run pytest -m shipped_data
+# The tests marked orekit need the real Orekit and a JVM; run them with:
+#   uv run pytest -m orekit
 markers = [
     "shipped_data: checks a real data file of the repository (not synthetic data)",
+    "orekit: needs the real Orekit and a JVM (not the fake Orekit)",
 ]
-addopts = "-m \"not shipped_data\""
+addopts = "-m \"not shipped_data and not orekit\""

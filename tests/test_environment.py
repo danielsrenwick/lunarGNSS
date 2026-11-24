@@ -6,6 +6,8 @@ check that they agree with each other and with the README, and that the
 old conda route (environment.yml, Orekit 10.3) is gone.
 """
 import os
+import subprocess
+import sys
 import tomllib
 
 import pytest
@@ -132,6 +134,9 @@ def test_pytest_settings_are_in_pyproject():
     assert options["testpaths"] == ["tests"]
     assert any(m.startswith("shipped_data:") for m in options["markers"])
     assert "not shipped_data" in options["addopts"]
+    # the tests that need the real Orekit and a JVM are opt-in too
+    assert any(m.startswith("orekit:") for m in options["markers"])
+    assert "not orekit" in options["addopts"]
     assert not os.path.exists(_path("pytest.ini"))
 
 
@@ -166,7 +171,8 @@ def test_readme_gives_the_uv_commands():
     readme = _read("README")
     for command in ("uv sync", "uv run python main.py",
                     "uv run python dataPrep.py", "uv run pytest",
-                    "uv run pytest -m shipped_data", "uv lock --upgrade"):
+                    "uv run pytest -m shipped_data", "uv run pytest -m orekit",
+                    "uv lock --upgrade"):
         assert command in readme, command
     assert "Python 3.14" in readme
 
@@ -174,3 +180,48 @@ def test_readme_gives_the_uv_commands():
 def test_venv_is_not_in_git():
     lines = [line.strip() for line in _read(".gitignore").splitlines()]
     assert ".venv/" in lines
+
+
+# ---------------------------------------------------------------------------
+# pytest set-up: the orekit marker and the LUNARGNSS_CONFIG fixture
+# ---------------------------------------------------------------------------
+def _pytest(args, cwd, env=None):
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"] + args,
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_orekit_tests_are_opt_in(tmp_path):
+    # a synthetic test file with the settings of this repository
+    (tmp_path / "test_marked.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.orekit\n"
+        "def test_needs_the_jvm():\n"
+        "    pass\n\n"
+        "def test_plain():\n"
+        "    pass\n")
+    settings = ["-c", _path("pyproject.toml"), "--rootdir", str(tmp_path),
+                "-q", str(tmp_path / "test_marked.py")]
+
+    default = _pytest(settings, str(tmp_path))
+    assert default.returncode == 0, default.stdout + default.stderr
+    assert "1 passed, 1 deselected" in default.stdout
+
+    opted_in = _pytest(settings + ["-m", "orekit"], str(tmp_path))
+    assert opted_in.returncode == 0, opted_in.stdout + opted_in.stderr
+    assert "1 passed, 1 deselected" in opted_in.stdout
+
+
+def test_config_env_is_removed_for_each_test():
+    # tests/conftest.py removes it, so no test reads a settings file that
+    # an earlier test gave to config.load()
+    assert "LUNARGNSS_CONFIG" not in os.environ
+
+
+def test_config_env_from_outside_does_not_reach_a_test():
+    env = dict(os.environ, LUNARGNSS_CONFIG=_path("config.yaml"))
+    node = ("tests/test_environment.py::"
+            "test_config_env_is_removed_for_each_test")
+    result = _pytest(["-q", node], REPO_DIR, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout

@@ -17,7 +17,12 @@
 simulation:
   # time between DOP samples (the integrator chooses its own steps)
   step_size: 900.0
-  # duration of each simulation (14 days)
+  # simulated time of each design, in seconds (here 14 days = 14 * 86400 s).
+  # The DOP is sampled at 0, step_size, 2 * step_size, ... below duration,
+  # and the station-keeping delta v compares the mean elements at the start
+  # with those at the end of this time. It must be at least 2 * step_size.
+  # A longer time costs proportionally more simulation time per design. For
+  # one sidereal month (about 27.3 days), use 28 days: 2419200.0
   duration: 1209600.0
   # start date of each simulation (UTC)
   initial_date: 2021-01-01T23:30:00Z
@@ -105,11 +110,32 @@ constraints:
   # value used for a DOP sample with fewer than four visible satellites, and
   # for every objective of a design whose simulation fails
   penalty: 1.0e6
-  # a design with more satellites is not simulated (see main.py)
-  max_satellites: 60
+  # largest number of satellites of a feasible design.
+  #   null (default): no limit. Every design is simulated and can be
+  #     feasible, whatever its number of satellites. The number of
+  #     satellites is still the 4th objective, so the optimiser prefers
+  #     fewer satellites. There is no constraint g1.
+  #   a whole number, for example 60: constraint g1 = satellites -
+  #     max_satellites, so a larger design is simulated but infeasible.
+  #     The runs before this setting existed used 60.
+  max_satellites: null
   max_gdop: 10.0
   max_hdop: 10.0
   max_dv: 1.0        # km/s
+  # largest permitted fraction of the (time, surface point) DOP samples
+  # without a GDoP or HDoP value (coverage gaps: fewer than four visible
+  # satellites, or a singular geometry).
+  #   null (default): no gap is permitted in the old way: each gap sample
+  #     counts as the penalty in the 3 sigma GDoP and HDoP. With
+  #     max_satellites: 60, this keeps the problem definition of the earlier
+  #     runs, and the results are the same bit for bit.
+  #   a fraction from 0 to below 1, for example 0.01: the GDoP and HDoP
+  #     objectives are mean + 3 std over the covered samples only, at
+  #     most the penalty (the penalty if no sample is covered), and a last
+  #     constraint g5 = gap fraction - max_coverage_gap is added. This is a
+  #     different problem: a run must keep the same setting (--resume uses
+  #     the settings stored with the run)
+  max_coverage_gap: null
 
 # ---------------------------------------------------------------------------
 # Optimiser (CTAEA, pymoo 0.6)
@@ -153,7 +179,9 @@ optimiser:
     tol: 1.0e-3
     n_skip: 4
     period: 30
-  # folder for the saved optimiser state of each generation
+  # folder for the saved optimiser state of each generation. main.py also
+  # stores the settings of the run there (settings.yaml), and --resume
+  # uses those settings, not this file
   generations_dir: generations
 
 # ---------------------------------------------------------------------------

@@ -14,12 +14,15 @@ def world(monkeypatch):
 
 
 def test_moon_attributes(world, monkeypatch):
-    monkeypatch.setattr(config.settings.moon, "flattening", 0.002)
+    import moon as moon_module
     from moon import moon
     from org.orekit.bodies import CelestialBodyFactory
     from org.orekit.utils import Constants
+    from fakes.no_settings import forbid_settings
 
-    Moon = moon()
+    # the flattening is an argument: the settings are not read
+    forbid_settings(monkeypatch, moon_module)
+    Moon = moon(0.002)
     body = CelestialBodyFactory.getMoon()
     assert Moon.eqRadius == Constants.MOON_EQUATORIAL_RADIUS
     assert Moon.flattening == 0.002
@@ -115,3 +118,11 @@ def test_define_groundstations_delegates_to_surface(world, monkeypatch):
     Moon.defineGroundstations(2, 7.0)
     assert calls["points"] == 2
     assert calls["geometry"] == (7.0, Moon.eqRadius, Moon.flattening)
+
+
+def test_flattening_defaults_to_the_settings(world, monkeypatch):
+    # old callers without the argument get moon.flattening of the settings
+    monkeypatch.setattr(config.settings.moon, "flattening", 0.003)
+    from moon import moon
+    assert moon().flattening == 0.003
+    assert moon(0.001).flattening == 0.001
