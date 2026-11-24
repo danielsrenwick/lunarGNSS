@@ -383,7 +383,7 @@ def test_measure_is_the_old_pipeline():
 def test_measure_gives_the_penalty_for_a_nan_delta_v(monkeypatch):
     result, sma, times = _completed()
     monkeypatch.setattr(dv, "calc_dv",
-                        lambda *args: np.array([np.nan] + [0.0] * 7))
+                        lambda *args, **kwargs: np.array([np.nan] + [0.0] * 7))
     out = score(result, sma, times, _stations(), MU, 8,
                            min_elevation=0.0, penalty=800.0,
                            max_fraction=0.5)
@@ -436,7 +436,7 @@ def test_measure_keeps_the_raw_values(monkeypatch):
     # arrays and delta v (with the NaN) are kept for evaluation.py
     result, sma, times = _completed()
     monkeypatch.setattr(dv, "calc_dv",
-                        lambda *args: np.array([np.nan] + [0.25] * 7))
+                        lambda *args, **kwargs: np.array([np.nan] + [0.25] * 7))
     kwargs = dict(min_elevation=0.1, penalty=800.0, max_fraction=0.5)
     stations = _stations()
     m = simulation.measure(result, sma, times, stations, MU, 8, **kwargs)

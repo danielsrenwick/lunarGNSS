@@ -450,3 +450,324 @@ def test_calc_dv_invalid_satellite_does_not_affect_others():
                         [0.0, 0.0], z, MU)
     assert result[0] == pytest.approx(0.0, abs=1e-12)
     assert np.isnan(result[1])
+
+
+# ---------------------------------------------------------------------------
+# eccentricity vector and apsidal turn
+# ---------------------------------------------------------------------------
+def e_vector(e, i, raan, aop):
+    """Eccentricity vector by hand: e times the unit vector to periapsis."""
+    return e * np.array([
+        np.cos(raan) * np.cos(aop) - np.sin(raan) * np.sin(aop) * np.cos(i),
+        np.sin(raan) * np.cos(aop) + np.cos(raan) * np.sin(aop) * np.cos(i),
+        np.sin(aop) * np.sin(i),
+    ])
+
+
+def apsidal_cost(a, e, dw, mu=MU):
+    """Classic cost (km/s) to turn the line of apsides by dw."""
+    p = a * (1 - e * e)
+    return 2 * np.sqrt(mu / p) * e * np.sin(dw / 2) / 1000
+
+
+def test_eccentricity_vector_points_to_periapsis():
+    a, e, i, raan, aop = 9000e3, 0.3, 0.7, 1.1, 2.0
+    r, v = state_from_elements(a, e, i, raan, aop, np.linspace(-3, 3, 9))
+    eVec = dv.eccentricity_vector(r, v, MU)
+    assert eVec.shape == (9, 3)
+    np.testing.assert_allclose(eVec, np.tile(e_vector(e, i, raan, aop),
+                                             (9, 1)), atol=1e-12)
+    # osculating_elements() gives the length of the same vector
+    _, eOut, _, _ = dv.osculating_elements(r, v, MU)
+    np.testing.assert_array_equal(eOut, np.linalg.norm(eVec, axis=-1))
+
+
+def test_apsidal_rotation_angle_in_one_plane():
+    z = np.array([0.0, 0.0, 1.0])
+    for dw in (0.0, 0.1, 1.0, np.pi / 2, 3.0, np.pi):
+        e1 = 0.2 * np.array([np.cos(dw), np.sin(dw), 0.0])
+        angle = dv.apsidal_rotation_angle([0.5, 0.0, 0.0], e1, z, z)
+        assert float(angle) == pytest.approx(dw, abs=1e-12)
+    # the sign of the turn does not matter
+    angle = dv.apsidal_rotation_angle([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], z, z)
+    assert float(angle) == pytest.approx(np.pi / 2)
+
+
+def test_apsidal_rotation_angle_ignores_a_pure_plane_change():
+    # periapsis at the ascending node: an inclination change turns the
+    # eccentricity vector with the plane, but not in the plane
+    e = 0.2
+    raan = 0.4
+    e0 = e_vector(e, 0.5, raan, 0.0)
+    e1 = e_vector(e, 0.8, raan, 0.0)
+    np.testing.assert_allclose(e0, e1, atol=1e-15)
+    angle = dv.apsidal_rotation_angle(e0, e1, normal(0.5, raan),
+                                      normal(0.8, raan))
+    assert float(angle) == pytest.approx(0.0, abs=1e-12)
+
+    # periapsis at 90 deg from the node: the vector turns by 0.3 rad in
+    # space, but the periapsis stays at the same place in the orbit
+    e0 = e_vector(e, 0.5, raan, np.pi / 2)
+    e1 = e_vector(e, 0.8, raan, np.pi / 2)
+    assert np.degrees(np.arccos(e0 @ e1 / e**2)) == pytest.approx(
+        np.degrees(0.3))
+    angle = dv.apsidal_rotation_angle(e0, e1, normal(0.5, raan),
+                                      normal(0.8, raan))
+    assert float(angle) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_apsidal_rotation_angle_with_plane_and_apsidal_change():
+    # inclination 0.5 -> 0.6 and argument of periapsis 1.0 -> 1.25
+    raan = 2.0
+    e0 = e_vector(0.1, 0.5, raan, 1.0)
+    e1 = e_vector(0.3, 0.6, raan, 1.25)
+    angle = dv.apsidal_rotation_angle(e0, e1, normal(0.5, raan),
+                                      normal(0.6, raan))
+    assert float(angle) == pytest.approx(0.25, abs=1e-12)
+
+
+def test_apsidal_rotation_angle_circular_orbit_is_zero():
+    z = [0.0, 0.0, 1.0]
+    tilted = normal(0.3, 0.1)
+    for e0, e1 in (([0.0, 0.0, 0.0], [0.1, 0.0, 0.0]),
+                   ([0.1, 0.0, 0.0], [0.0, 0.0, 0.0]),
+                   ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])):
+        angle = dv.apsidal_rotation_angle(e0, e1, z, tilted)
+        assert float(angle) == 0.0
+
+
+def test_apsidal_rotation_angle_vectorised():
+    z = np.tile([0.0, 0.0, 1.0], (3, 1))
+    dw = np.array([0.0, 0.5, 2.0])
+    e0 = np.tile([0.1, 0.0, 0.0], (3, 1))
+    e1 = 0.1 * np.stack([np.cos(dw), np.sin(dw), np.zeros(3)], axis=-1)
+    np.testing.assert_allclose(dv.apsidal_rotation_angle(e0, e1, z, z), dw,
+                               atol=1e-12)
+
+
+def test_calc_dv_apsides_turned_by_180_deg():
+    # equal a, e and plane, periapses opposite: the old model gave 0.
+    # dv = 2 sqrt(mu / p) e sin(90 deg) = 2 sqrt(mu / p) e
+    a, e = 10000e3, 0.3
+    z = [0.0, 0.0, 1.0]
+    old = dv.calc_dv(a, e, z, a, e, z, MU)
+    result = dv.calc_dv(a, e, z, a, e, z, MU, start_e_vector=[e, 0.0, 0.0],
+                        end_e_vector=[-e, 0.0, 0.0])
+    p = a * (1 - e * e)
+    expected = 2 * np.sqrt(MU / p) * e / 1000
+    assert float(old) == pytest.approx(0.0, abs=1e-12)
+    assert float(result) == pytest.approx(expected, rel=1e-12)
+    # by hand: p = 9100 km, sqrt(mu / p) = 734.16 m/s, 2 x 0.3 x that
+    assert float(result) == pytest.approx(0.440498, rel=1e-5)
+
+
+def test_calc_dv_without_apsidal_turn_is_bit_identical():
+    # different a and e, the same plane and the same periapsis direction:
+    # the apsidal angle is exactly 0 and the old value is kept bit for bit
+    a0 = np.array([5000e3, 12000e3, 30000e3])
+    a1 = np.array([5010e3, 11990e3, 30200e3])
+    e0 = np.array([0.0, 0.2, 0.45])
+    e1 = np.array([0.001, 0.21, 0.44])
+    h = np.stack([normal(0.3, 0.2), normal(1.2, 3.0), normal(1.5, 5.0)])
+    v0 = np.stack([e_vector(1.0, 0.3, 0.2, 0.5), e_vector(1.0, 1.2, 3.0, 2.0),
+                   e_vector(1.0, 1.5, 5.0, 4.0)])
+
+    old = dv.calc_dv(a0, e0, h, a1, e1, h, MU)
+    new = dv.calc_dv(a0, e0, h, a1, e1, h, MU, start_e_vector=v0,
+                     end_e_vector=v0 * 2)
+    assert np.all(old > 0)
+    assert [x.hex() for x in new] == [x.hex() for x in old]
+
+
+def test_calc_dv_plane_change_without_apsidal_turn():
+    # periapsis on the line of nodes, RAAN unchanged, inclination changed:
+    # the periapsis does not move in the plane, so only rounding is added
+    a, e = 12000e3, 0.2
+    h0, h1 = normal(1.2, 3.0), normal(1.25, 3.0)
+    v0 = e_vector(e, 1.2, 3.0, 0.0)
+    v1 = e_vector(e, 1.25, 3.0, 0.0)
+    old = dv.calc_dv(a, e, h0, 11990e3, e, h1, MU)
+    new = dv.calc_dv(a, e, h0, 11990e3, e, h1, MU, start_e_vector=v0,
+                     end_e_vector=v1)
+    assert float(new) == pytest.approx(float(old), rel=1e-13)
+
+
+def test_calc_dv_needs_both_eccentricity_vectors():
+    z = [0.0, 0.0, 1.0]
+    with pytest.raises(ValueError):
+        dv.calc_dv(5e6, 0.1, z, 5e6, 0.1, z, MU, start_e_vector=[1, 0, 0])
+
+
+def test_calc_dv_circular_orbit_has_no_apsidal_cost():
+    z = [0.0, 0.0, 1.0]
+    result = dv.calc_dv([5e6, 5e6], [0.0, 0.0], [z, z], [5e6, 5e6],
+                        [0.0, 0.0], [z, z], MU,
+                        start_e_vector=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                        end_e_vector=[[0.0, 0.0, 0.0], [1e-9, 0.0, 0.0]])
+    assert np.all(np.isfinite(result))
+    np.testing.assert_array_equal(result, [0.0, 0.0])
+
+
+def test_calc_dv_plane_change_and_apsidal_turn_together():
+    # equal a and e, inclination 0.5 -> 0.55, periapsis 1.0 -> 1.2 rad
+    a, e, raan = 8000e3, 0.2, 0.7
+    h0, h1 = normal(0.5, raan), normal(0.55, raan)
+    v0 = e_vector(e, 0.5, raan, 1.0)
+    v1 = e_vector(e, 0.55, raan, 1.2)
+    planeOnly = dv.calc_dv(a, e, h0, a, e, h1, MU)
+    result = dv.calc_dv(a, e, h0, a, e, h1, MU, start_e_vector=v0,
+                        end_e_vector=v1)
+    assert float(result) == pytest.approx(
+        float(planeOnly) + apsidal_cost(a, e, 0.2), rel=1e-12)
+    # the plane change part is the combined burn at apoapsis
+    va = np.sqrt(MU * (1 - e) / (a * (1 + e)))
+    assert float(planeOnly) == pytest.approx(
+        2 * va * np.sin(0.025) / 1000, rel=1e-9)
+
+
+def test_calc_dv_uses_the_mean_eccentricity_for_the_apsidal_turn():
+    z = [0.0, 0.0, 1.0]
+    a = 9000e3
+    result = dv.calc_dv(a, 0.1, z, a, 0.3, z, MU,
+                        start_e_vector=[1.0, 0.0, 0.0],
+                        end_e_vector=[0.0, 1.0, 0.0])
+    hohmann = dv.calc_dv(a, 0.1, z, a, 0.3, z, MU)
+    assert float(result) == pytest.approx(
+        float(hohmann) + apsidal_cost(a, 0.2, np.pi / 2), rel=1e-12)
+
+
+def test_turn_direction_constant_rate_and_degenerate_cases():
+    d0 = np.array([2.0, 0.0, 0.0])
+    d1 = np.array([0.0, 3.0, 0.0])
+    for s in (0.0, 0.5, 1.0, 1.5):
+        u = dv.turn_direction(d0, d1, s)
+        np.testing.assert_allclose(
+            u, [np.cos(s * np.pi / 2), np.sin(s * np.pi / 2), 0.0],
+            atol=1e-15)
+    np.testing.assert_array_equal(dv.turn_direction(d0, 5 * d0, 2.0),
+                                  [1.0, 0.0, 0.0])
+    assert np.all(np.isnan(dv.turn_direction(np.zeros(3), d1, 1.0)))
+
+
+# ---------------------------------------------------------------------------
+# station_keeping_dv with a turning line of apsides
+# ---------------------------------------------------------------------------
+def kepler_states(times, a, e, i, raan, aop, mu=MU):
+    """Two-body states at the given times; aop can change with time.
+
+    The mean anomaly grows at the Keplerian rate; Kepler's equation is
+    solved by Newton iteration.
+    """
+    times = np.asarray(times, dtype=float)
+    aop = np.broadcast_to(np.asarray(aop, dtype=float), times.shape)
+    meanAnomaly = np.sqrt(mu / a**3) * times
+    E = meanAnomaly.copy()
+    for _ in range(50):
+        E = E - (E - e * np.sin(E) - meanAnomaly) / (1 - e * np.cos(E))
+    nu = 2 * np.arctan2(np.sqrt(1 + e) * np.sin(E / 2),
+                        np.sqrt(1 - e) * np.cos(E / 2))
+    pos = np.empty((times.size, 3))
+    vel = np.empty((times.size, 3))
+    for k in range(times.size):
+        r, v = state_from_elements(a, e, i, raan, aop[k], nu[k], mu)
+        pos[k], vel[k] = r[0], v[0]
+    return pos, vel
+
+
+def test_station_keeping_dv_charges_a_slow_apsidal_turn():
+    # the periapsis turns at a constant rate, by 5 deg from the first to
+    # the last sample; a, e and the plane stay the same
+    a, e, i, raan = 8000e3, 0.3, np.radians(50.0), 0.4
+    times = np.arange(0.0, 14 * 86400.0, 900.0)
+    span = times[-1] - times[0]
+    dw = np.radians(5.0)
+    aop = 1.0 + dw * times / span
+    pos, vel = kepler_states(times, a, e, i, raan, aop)
+    period = 2 * np.pi * np.sqrt(a**3 / MU)
+
+    result = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
+                                   np.array([period]), MU, 0.5)
+
+    # the only cost is the apsidal turn; the window means of a turning
+    # vector are slightly shorter than e, so the tolerance is 1e-4
+    assert result.shape == (1,)
+    assert result[0] == pytest.approx(apsidal_cost(a, e, dw), rel=1e-4)
+    # by hand: p = 7280 km, sqrt(mu / p) = 820.8 m/s,
+    # 2 x 820.8 x 0.3 x sin(2.5 deg) = 21.5 m/s
+    assert result[0] == pytest.approx(0.0215, rel=1e-2)
+
+    # the same orbit without the turn costs nothing
+    pos, vel = kepler_states(times, a, e, i, raan, 1.0)
+    still = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
+                                  np.array([period]), MU, 0.5)
+    assert still[0] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_station_keeping_dv_circular_orbit_gives_no_nan():
+    # e = 0 exactly: the eccentricity vector has no direction
+    a, i = 6000e3, 0.9
+    times = np.arange(0.0, 2 * 86400.0, 600.0)
+    pos, vel = kepler_states(times, a, 0.0, i, 0.2, 0.0)
+    period = 2 * np.pi * np.sqrt(a**3 / MU)
+    result = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
+                                   np.array([period]), MU, 0.5)
+    assert np.isfinite(result[0])
+    assert result[0] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_station_keeping_dv_node_drift_turns_the_apsides_by_cos_i():
+    # the RAAN drifts by 2 deg and the argument of periapsis is constant.
+    # The argument of periapsis is measured from the equator, not from the
+    # line where the two planes cross. In the start plane, the periapsis
+    # therefore turns by about dRAAN cos(i) (exactly dRAAN for i = 0, where
+    # only RAAN + aop has a meaning), and this turn has a cost
+    a, e, i = 8000e3, 0.3, np.radians(50.0)
+    times = np.arange(0.0, 14 * 86400.0, 900.0)
+    span = times[-1] - times[0]
+    shift = np.radians(2.0)
+    raan = shift * times / span
+    pos = np.empty((times.size, 3))
+    vel = np.empty((times.size, 3))
+    for k, t in enumerate(times):
+        pos[k], vel[k] = [x[0] for x in kepler_states([t], a, e, i, raan[k],
+                                                      1.0)]
+    period = 2 * np.pi * np.sqrt(a**3 / MU)
+
+    result = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
+                                   np.array([period]), MU, 0.5)
+
+    h0, h1 = normal(i, 0.0), normal(i, shift)
+    v0, v1 = e_vector(e, i, 0.0, 1.0), e_vector(e, i, shift, 1.0)
+    angle = float(dv.apsidal_rotation_angle(v0, v1, h0, h1))
+    assert angle == pytest.approx(shift * np.cos(i), rel=1e-3)
+    planeOnly = float(dv.calc_dv(a, e, h0, a, e, h1, MU))
+    assert result[0] == pytest.approx(planeOnly + apsidal_cost(a, e, angle),
+                                      rel=1e-3)
+    assert result[0] > 1.3 * planeOnly
+
+
+@pytest.mark.filterwarnings("error")
+def test_station_keeping_dv_short_runs_and_a_nan_satellite():
+    # one, two and three samples, a period longer than the run and a NaN
+    # period: no warning, the turning and the circular orbit stay finite,
+    # and a satellite with a NaN sample is NaN without changing the others
+    a = 8000e3
+    period = 2 * np.pi * np.sqrt(a**3 / MU)
+    for count in (1, 2, 3):
+        times = np.arange(count) * 900.0
+        p1, v1 = kepler_states(times, a, 0.2, 0.5, 0.1, 1.0 + 1e-6 * times)
+        p2, v2 = kepler_states(times, a, 0.0, 0.5, 0.1, 0.0)
+        p3, v3 = p1.copy(), v1.copy()
+        p3[0] = np.nan
+        pos, vel = np.stack([p1, p2, p3], 1), np.stack([v1, v2, v3], 1)
+        for per in (period, 1e9, np.nan):
+            result = dv.station_keeping_dv(times, pos, vel,
+                                           np.array([per] * 3), MU, 0.5)
+            assert np.all(np.isfinite(result[:2]))
+            assert np.isnan(result[2])
+            alone = dv.station_keeping_dv(times, pos[:, :2], vel[:, :2],
+                                          np.array([per] * 2), MU, 0.5)
+            np.testing.assert_array_equal(result[:2], alone)
+            if count == 1:
+                # one sample: nothing has drifted
+                np.testing.assert_array_equal(result[:2], [0.0, 0.0])

@@ -351,7 +351,7 @@ def test_dumped_file_has_the_version_and_the_source(tmp_path):
     text = open(path, encoding="utf-8").read()
     assert "# source: %s\n" % original.source in text
     data = yaml.safe_load(text)
-    assert data["schema_version"] == config.SCHEMA_VERSION == 1
+    assert data["schema_version"] == config.SCHEMA_VERSION == 2
     assert "source" not in data
     # the sections are in the order of config.yaml, and each range is on
     # one line
@@ -371,12 +371,15 @@ def test_dump_replaces_an_old_file(tmp_path):
 
 def test_schema_version_is_checked(tmp_path):
     data = copy.deepcopy(default_data())
-    data["schema_version"] = 1
+    data["schema_version"] = 2
     assert config.read_settings(write(tmp_path, data)).moon.flattening == (
         0.0012)
-    data["schema_version"] = 2
-    with pytest.raises(ValueError, match="schema_version 2"):
-        config.read_settings(write(tmp_path, data))
+    # version 1 has the delta v without the turn of the line of apsides,
+    # so a run stored with it must not resume with the new delta v
+    for version in (1, 3):
+        data["schema_version"] = version
+        with pytest.raises(ValueError, match="schema_version %d" % version):
+            config.read_settings(write(tmp_path, data))
 
 
 def test_diff_of_equal_settings_is_empty(tmp_path):

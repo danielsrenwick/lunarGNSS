@@ -6,7 +6,8 @@ the sample times, and it estimates the delta-v needed to put each satellite
 back on its original orbit at the end of the simulation.
 
 The steps are:
-  1. osculating_elements()  a, e, i and the orbit normal at each sample
+  1. osculating_elements()  a, e, i and the orbit normal at each sample;
+     eccentricity_vector()  the eccentricity vector at each sample
   2. window_length()        the averaging length: one orbital period, but
                             never more than half of the sampled span
   3. averaging_windows()    the samples in the first and last window
@@ -20,7 +21,9 @@ The steps are:
                             time, whatever its orbital period
   6. calc_dv()              two-burn manoeuvre from the end orbit back to the
                             start orbit, with the plane change angle taken
-                            from the angle between the two orbit normals
+                            from the angle between the two orbit normals,
+                            plus the cost to turn the line of apsides back
+                            (apsidal_rotation_angle())
 """
 import numpy as np
 
@@ -47,17 +50,29 @@ def osculating_elements(r, v, mu):
         # semi-major axis from the vis-viva equation
         a = 1.0 / (2.0 / rNorm - vSquared / mu)
 
-        # eccentricity vector, which points to periapsis
-        rDotV = np.sum(r * v, axis=-1)
-        eVector = (((vSquared - mu / rNorm)[..., np.newaxis] * r) -
-                   (rDotV[..., np.newaxis] * v)) / mu
-        e = np.linalg.norm(eVector, axis=-1)
+        e = np.linalg.norm(eccentricity_vector(r, v, mu), axis=-1)
 
         # inclination is the angle between the orbit normal and the z axis
         # of the frame; clip() protects against rounding just outside +-1
         i = np.arccos(np.clip(hUnit[..., 2], -1.0, 1.0))
 
     return a, e, i, hUnit
+
+
+# computes the eccentricity vector from position r (N, 3) in metres and
+# velocity v (N, 3) in m/s, for gravitational parameter mu in m^3/s^2.
+# The vector points to periapsis and its length is the eccentricity e.
+# Returns (N, 3)
+def eccentricity_vector(r, v, mu):
+    r = np.asarray(r, dtype=float)
+    v = np.asarray(v, dtype=float)
+
+    rNorm = np.linalg.norm(r, axis=-1)
+    vSquared = np.sum(v * v, axis=-1)
+    rDotV = np.sum(r * v, axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return (((vSquared - mu / rNorm)[..., np.newaxis] * r) -
+                (rDotV[..., np.newaxis] * v)) / mu
 
 
 # selects the samples used to compute the mean elements at the start and
@@ -146,22 +161,37 @@ def extrapolate_elements(start, end, c0, c1, t):
     e = np.maximum(e0 + s * (e1 - e0), 0.0)
     i = i0 + s * (i1 - i0)
 
-    # unit normals, and the unit vector w in the plane of the two normals
+    h = turn_direction(h0, h1, s)
+
+    return a, e, i, h
+
+
+# turns the direction of the vector d0 towards the direction of d1 (both
+# (..., 3), not necessarily unit vectors) at a constant rate: the result is
+# the unit vector at s times the angle between them, in the plane of the
+# two vectors. s = 0 gives d0 / |d0|, s = 1 gives d1 / |d1|, and other
+# values of s extend the turn. extrapolate_elements() uses it for the orbit
+# normal and station_keeping_dv() for the direction of the eccentricity
+# vector. Two parallel vectors give d0 / |d0|. A zero vector has no
+# direction and gives NaN
+def turn_direction(d0, d1, s):
+    d0 = np.asarray(d0, dtype=float)
+    d1 = np.asarray(d1, dtype=float)
+
+    # unit vectors, and the unit vector w in the plane of the two vectors
     # that is perpendicular to u0 and points towards u1
     with np.errstate(divide="ignore", invalid="ignore"):
-        u0 = h0 / np.linalg.norm(h0, axis=-1, keepdims=True)
-        u1 = h1 / np.linalg.norm(h1, axis=-1, keepdims=True)
+        u0 = d0 / np.linalg.norm(d0, axis=-1, keepdims=True)
+        u1 = d1 / np.linalg.norm(d1, axis=-1, keepdims=True)
         angle = np.asarray(plane_change_angle(u0, u1))
         cosAngle = np.sum(u0 * u1, axis=-1, keepdims=True)
         w = u1 - cosAngle * u0
         w = w / np.linalg.norm(w, axis=-1, keepdims=True)
 
         turn = (s * angle)[..., np.newaxis]
-        h = np.cos(turn) * u0 + np.sin(turn) * w
-    # two parallel normals give w = 0 / 0; the plane then does not move
-    h = np.where((angle[..., np.newaxis] > 0.0) & np.isfinite(w), h, u0)
-
-    return a, e, i, h
+        u = np.cos(turn) * u0 + np.sin(turn) * w
+    # two parallel vectors give w = 0 / 0; the direction then does not move
+    return np.where((angle[..., np.newaxis] > 0.0) & np.isfinite(w), u, u0)
 
 
 # averages the elements over the samples on axis 0.
@@ -216,6 +246,50 @@ def plane_change_angle(h0, h1):
     return np.arctan2(sinAngle, cosAngle)
 
 
+# computes the angle in radians (0 to pi) by which the line of apsides
+# turns in the orbit plane, from the start orbit to the end orbit.
+#   start_e_vector, end_e_vector  eccentricity vectors (..., 3); only their
+#                                 directions are used
+#   start_normal, end_normal      orbit normals (..., 3)
+# The end eccentricity vector is first turned with the rotation that takes
+# the end normal onto the start normal (about the axis end x start, by the
+# plane change angle). Both vectors are then in the start plane, and the
+# angle between them is the turn of the periapsis in that plane. Without
+# this step, a plane change alone would show as an apsidal turn.
+# A zero eccentricity vector (a circular orbit) has no periapsis; the angle
+# is then 0, not NaN. Two parallel or opposite normals need no rotation
+def apsidal_rotation_angle(start_e_vector, end_e_vector, start_normal,
+                           end_normal):
+    e0 = np.asarray(start_e_vector, dtype=float)
+    e1 = np.asarray(end_e_vector, dtype=float)
+    n0 = np.asarray(start_normal, dtype=float)
+    n1 = np.asarray(end_normal, dtype=float)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        n0 = n0 / np.linalg.norm(n0, axis=-1, keepdims=True)
+        n1 = n1 / np.linalg.norm(n1, axis=-1, keepdims=True)
+
+        # Rodrigues rotation of e1 about the unit axis k by the plane change
+        # angle theta:
+        #   e1 cos(theta) + (k x e1) sin(theta) + k (k . e1) (1 - cos(theta))
+        axis = np.cross(n1, n0)
+        sinTheta = np.linalg.norm(axis, axis=-1, keepdims=True)
+        cosTheta = np.sum(n1 * n0, axis=-1, keepdims=True)
+        k = axis / sinTheta
+        rotated = (e1 * cosTheta + np.cross(k, e1) * sinTheta +
+                   k * np.sum(k * e1, axis=-1, keepdims=True) *
+                   (1.0 - cosTheta))
+    # parallel or opposite normals give k = 0 / 0: e1 is then already in
+    # the start plane
+    rotated = np.where(np.isfinite(k), rotated, e1)
+
+    # arctan2 of the unnormalised vectors: a zero vector gives
+    # arctan2(0, 0) = 0
+    sinAngle = np.linalg.norm(np.cross(e0, rotated), axis=-1)
+    cosAngle = np.sum(e0 * rotated, axis=-1)
+    return np.arctan2(sinAngle, cosAngle)
+
+
 # calculates the delta v required to return the satellite
 # back to its original orbit - station keeping.
 # All inputs can be scalars or arrays over the satellites:
@@ -223,10 +297,16 @@ def plane_change_angle(h0, h1):
 #   start_e, end_e            eccentricity
 #   start_normal, end_normal  orbit normals (..., 3)
 #   mu                        gravitational parameter (m^3/s^2)
+#   start_e_vector, end_e_vector
+#                             eccentricity vectors (..., 3), optional. Only
+#                             their directions are used, for the apsidal
+#                             turn (start_e and end_e give the lengths).
+#                             Without them the apsidal turn is taken as 0
 # Returns the delta v in km/s. The result is NaN for an orbit that is not
 # a closed ellipse (a <= 0, e < 0, e >= 1 or NaN), so the caller can
 # replace it with a penalty
-def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu):
+def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu,
+            start_e_vector=None, end_e_vector=None):
     # final orbit of the satellite after propagation
     a1 = np.asarray(end_a, dtype=float)
     e1 = np.asarray(end_e, dtype=float)
@@ -269,6 +349,26 @@ def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu):
 
         dv = dv1 + dv2
 
+        # Burn 3: the two burns above assume that the periapses of the two
+        # orbits point the same way. If the line of apsides has turned by
+        # dw in the plane (the Earth turns it by some degrees in 14 days),
+        # one burn where the two orbits cross turns it back. The classic
+        # cost of this burn is
+        #   dv_w = 2 sqrt(mu / p) e sin(dw / 2),   p = a (1 - e^2)
+        # with the mean a and the mean e of the start and the end orbit.
+        # It is 0 for a circular orbit and largest (2 sqrt(mu / p) e) for
+        # a turn of 180 deg. The three burns are added, which is an upper
+        # limit: a combined manoeuvre can cost less
+        if (start_e_vector is None) != (end_e_vector is None):
+            raise ValueError("give both eccentricity vectors or neither")
+        if start_e_vector is not None:
+            dw = apsidal_rotation_angle(start_e_vector, end_e_vector,
+                                        start_normal, end_normal)
+            meanA = 0.5 * (a1 + a2)
+            meanE = 0.5 * (e1 + e2)
+            p = meanA * (1 - meanE * meanE)
+            dv = dv + 2 * np.sqrt(mu / p) * meanE * np.sin(dw / 2)
+
         # only closed elliptical orbits are valid for this model
         valid = (a1 > 0) & (a2 > 0) & (e1 >= 0) & (e1 < 1) & (e2 >= 0) & (
             e2 < 1)
@@ -293,9 +393,14 @@ def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu):
 # every design is measured over the whole run. Without this, a long period
 # hid most of the drift (only 17 % of it was seen at a = 50,000 km), and
 # the optimiser was pushed towards high orbits.
-# This was analysis.stationKeepingDv(); the body is unchanged, so the
-# results are the same bit for bit. The helpers are looked up as module
-# globals at each call, so a test can still patch dv.calc_dv
+# The eccentricity is averaged as a vector, not only as its length, so the
+# turn of the line of apsides is seen too. The mean e is the length of the
+# mean vector. The length is extended linearly like a, and the direction
+# turns at a constant rate like the normal. For a near-circular orbit the
+# direction of the mean vector is not defined; the apsidal turn is then 0
+# (its cost is about 0 anyway, because it is proportional to e).
+# The helpers are looked up as module globals at each call, so a test can
+# still patch dv.calc_dv
 def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
                        max_fraction):
     times = np.asarray(times, dtype=float)
@@ -303,14 +408,26 @@ def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
     startA, startE = np.empty(nSats), np.empty(nSats)
     endA, endE = np.empty(nSats), np.empty(nSats)
     startNormal, endNormal = np.empty((nSats, 3)), np.empty((nSats, 3))
+    startEVector, endEVector = np.empty((nSats, 3)), np.empty((nSats, 3))
 
     for j in range(nSats):
-        a, e, i, hUnit = osculating_elements(inertial_pos[:, j],
+        a, _, i, hUnit = osculating_elements(inertial_pos[:, j],
                                              inertial_vel[:, j], mu)
+        eVector = eccentricity_vector(inertial_pos[:, j], inertial_vel[:, j],
+                                      mu)
         window = window_length(times, periods[j], max_fraction)
         first, last = averaging_windows(times, window)
+
+        # mean elements over each window, with e from the mean vector
+        startVector = np.mean(eVector[first], axis=0)
+        endVector = np.mean(eVector[last], axis=0)
+        e = np.linalg.norm(eVector, axis=-1)
         startMean = mean_elements(a[first], e[first], i[first], hUnit[first])
         endMean = mean_elements(a[last], e[last], i[last], hUnit[last])
+        startMean = (startMean[0], np.linalg.norm(startVector), startMean[2],
+                     startMean[3])
+        endMean = (endMean[0], np.linalg.norm(endVector), endMean[2],
+                   endMean[3])
 
         # mean elements at the first and at the last sample time
         c0, c1 = window_centres(times, first, last)
@@ -319,4 +436,13 @@ def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
         endA[j], endE[j], _, endNormal[j] = extrapolate_elements(
             startMean, endMean, c0, c1, times[-1])
 
-    return calc_dv(startA, startE, startNormal, endA, endE, endNormal, mu)
+        # direction of the eccentricity vector at the first and the last
+        # sample time; no direction (a zero vector) gives a zero vector
+        for target, t in ((startEVector, times[0]), (endEVector, times[-1])):
+            baseline = c1 - c0
+            s = (t - c0) / baseline if baseline > 0.0 else 0.0
+            direction = turn_direction(startVector, endVector, s)
+            target[j] = np.where(np.isfinite(direction), direction, 0.0)
+
+    return calc_dv(startA, startE, startNormal, endA, endE, endNormal, mu,
+                   start_e_vector=startEVector, end_e_vector=endEVector)

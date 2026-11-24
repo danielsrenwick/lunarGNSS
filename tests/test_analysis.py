@@ -346,7 +346,7 @@ def test_station_keeping_dv_uses_mean_elements_per_satellite():
 def test_nan_dv_gets_penalty(world, monkeypatch):
     monkeypatch.setattr(
         analysis.dv, "calc_dv",
-        lambda *args: np.array([np.nan] + [0.0] * (N_SATS - 1)))
+        lambda *args, **kwargs: np.array([np.nan] + [0.0] * (N_SATS - 1)))
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     assert result[2] == pytest.approx(config.settings.constraints.penalty / N_SATS)
 

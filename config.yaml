@@ -44,7 +44,8 @@ moon:
 
 # station-keeping delta v: the start and end mean elements are averaged over
 # one orbital period, but each averaging window is at most this fraction of
-# the run. 0.5 is the largest value at which the two windows cannot overlap
+# the run. 0.5 is the largest value at which the two windows cannot overlap.
+# The delta v includes the cost to turn the line of apsides back (dv.py)
 delta_v:
   window_max_fraction: 0.5
 

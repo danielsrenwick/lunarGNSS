@@ -39,9 +39,14 @@ CONFIG_ENV = "LUNARGNSS_CONFIG"
 # name of the file in which main.py stores the settings of a run, in the
 # folder of its generation files
 RUN_SETTINGS_FILE = "settings.yaml"
-# version of the layout of a stored settings file (the key schema_version).
+# version of a stored settings file (the key schema_version). It changes
+# when the layout of the file changes, or when the same settings give
+# other objective values, so that a stored run does not resume with
+# objectives that it cannot compare with its earlier generations.
+#   1  the first stored settings
+#   2  the delta v also counts the turn of the line of apsides (dv.py)
 # A settings file without the key (config.yaml) is read as this version
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 Positive = Annotated[float, Field(gt=0)]
 NonNegative = Annotated[float, Field(ge=0)]
