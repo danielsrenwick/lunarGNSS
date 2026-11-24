@@ -42,7 +42,7 @@ POINTS = 60
 # data files are set by install() to synthetic files
 SETTINGS = {
     ("simulation", "step_size"): STEP,
-    ("simulation", "duration"): 6 * 3600.0,
+    ("simulation", "duration_days"): 0.25,  # 6 h
     ("simulation", "initial_date"): datetime.datetime(
         2021, 1, 1, 23, 30, tzinfo=datetime.timezone.utc),
     ("simulation", "propagation_chunk_samples"): 8,

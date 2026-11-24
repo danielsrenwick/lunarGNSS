@@ -56,6 +56,8 @@ def changed(tmp_path, keys, value):
 def test_default_file_has_the_values_of_the_old_config_py():
     s = config.read_settings(config.DEFAULT_CONFIG_FILE)
     assert s.simulation.step_size == 900.0
+    # the file gives days; the code gets seconds
+    assert s.simulation.duration_days == 14.0
     assert s.simulation.duration == 86400.0 * 14
     assert s.simulation.initial_date == datetime.datetime(
         2021, 1, 1, 23, 30, 0, tzinfo=datetime.timezone.utc)
@@ -65,8 +67,14 @@ def test_default_file_has_the_values_of_the_old_config_py():
     assert s.simulation.station_altitude == 0.0
     assert s.moon.flattening == 0.0012
     assert s.delta_v.harmonics == 2
+    # a 12U CubeSat: the largest 12U mass, and one quarter of the surface
+    # of a 226.3 x 226.3 x 366.0 mm box (the old satellite was 250 kg and
+    # 3.92 m^2, similar to Starlink)
     assert (s.satellite.mass, s.satellite.srp_area,
-            s.satellite.srp_cr) == (250.0, 3.92, 1.8)
+            s.satellite.srp_cr) == (24.0, 0.1084, 1.8)
+    box = (0.2263, 0.2263, 0.366)
+    surface = 2 * (box[0] * box[1] + box[0] * box[2] + box[1] * box[2])
+    assert s.satellite.srp_area == round(surface / 4, 4)
     assert (s.integrator.position_tolerance, s.integrator.min_step,
             s.integrator.max_step) == (1.0, 1.0e-3, 900.0)
     assert (s.events.eclipse_max_check, s.events.eclipse_threshold,
@@ -79,18 +87,17 @@ def test_default_file_has_the_values_of_the_old_config_py():
     assert s.orekit.data_file == os.path.join(REPO, "orekit-data.zip")
     assert s.orekit.jvm_max_heap == "2048m"
     assert s.constraints.penalty == 1.0e6
-    # the delta v limit is now a rate: the old 1.0 km/s for a 14-day run
-    # is 1.0 * 365.25 / 14 = 26.09 km/s per year, rounded to 26.1
+    # max_hdop is tighter than the old 10, and the delta v limit is a rate
+    # in km/s per year (the old 1.0 km/s for 14 days was 26.1 per year)
     assert (s.constraints.max_gdop, s.constraints.max_hdop,
-            s.constraints.max_dv_per_year) == (10.0, 10.0, 26.1)
-    # the old config.py had a limit of 60 satellites; config.yaml now has
-    # no limit (null)
-    assert s.constraints.max_satellites is None
+            s.constraints.max_dv_per_year) == (10.0, 4.0, 3.0)
+    # the limit of 60 satellites of the old config.py
+    assert s.constraints.max_satellites == 60
     assert s.parallel.cpus == 8
     assert s.parallel.max_tasks_per_child is None
     assert s.optimiser.generations_dir == os.path.join(REPO, "generations")
-    # the old 0.1 km/s for a 14-day run, as a rate per year (2.609)
-    assert s.results.max_dv_per_year == 2.61
+    # km/s per year (the old 0.1 km/s for 14 days was 2.61 per year)
+    assert s.results.max_dv_per_year == 1.0
     assert s.results.output == os.path.join(REPO, "results", "results.csv")
 
 
@@ -100,7 +107,9 @@ def test_default_file_has_the_old_optimiser_settings():
     assert (opt.reference_directions.method,
             opt.reference_directions.seed) == ("energy", 1)
     assert opt.bounds.lower() == [5000.0, 0.0, 0.0, 0.0, 3.0, 3.0, 0.0]
-    assert opt.bounds.upper() == [50000.0, 0.5, 90.0, 360.0, 10.0, 10.0, 1.0]
+    # the old upper limit of a was 50000 km; above 30000 km every design
+    # violates constraints.max_apoapsis
+    assert opt.bounds.upper() == [30000.0, 0.5, 90.0, 360.0, 10.0, 10.0, 1.0]
     assert opt.integer_margin == 0.5
     assert (opt.crossover.prob, opt.crossover.eta,
             opt.crossover.n_offsprings) == (0.9, 5.0, 2)
@@ -112,7 +121,9 @@ def test_default_file_has_the_old_optimiser_settings():
 def test_default_file_has_the_old_post_processing_settings():
     r = config.read_settings(config.DEFAULT_CONFIG_FILE).results
     assert r.first_generation == 6
-    assert r.weights == (0.3, 0.3, 0.1, 0.3)
+    # the old weights were (0.3, 0.3, 0.1, 0.3); all objectives now count
+    # the same
+    assert r.weights == (0.25, 0.25, 0.25, 0.25)
     assert r.theta == 0.5
 
 
@@ -195,9 +206,9 @@ def test_source_is_not_a_setting(tmp_path):
 
 def test_assignment_is_checked_too(restore):
     with pytest.raises(ValidationError):
-        config.settings.simulation.duration = -1.0
-    config.settings.simulation.duration = 3600.0
-    assert config.settings.simulation.duration == 3600.0
+        config.settings.simulation.duration_days = -1.0
+    config.settings.simulation.duration_days = 0.5
+    assert config.settings.simulation.duration == 43200.0
 
 
 def test_no_heap_limit(tmp_path):
@@ -356,12 +367,12 @@ def test_dumped_file_has_the_version_and_the_source(tmp_path):
     text = open(path, encoding="utf-8").read()
     assert "# source: %s\n" % original.source in text
     data = yaml.safe_load(text)
-    assert data["schema_version"] == config.SCHEMA_VERSION == 5
+    assert data["schema_version"] == config.SCHEMA_VERSION == 6
     assert "source" not in data
     # the sections are in the order of config.yaml, and each range is on
     # one line
     assert list(data)[1:] == list(default_data())
-    assert "  a: [5000.0, 50000.0]\n" in text
+    assert "  a: [5000.0, 30000.0]\n" in text
     # no temporary file is left
     assert sorted(os.listdir(str(tmp_path))) == ["settings.yaml", "source"]
 
@@ -376,7 +387,7 @@ def test_dump_replaces_an_old_file(tmp_path):
 
 def test_schema_version_is_checked(tmp_path):
     data = copy.deepcopy(default_data())
-    data["schema_version"] = 5
+    data["schema_version"] = 6
     assert config.read_settings(write(tmp_path, data)).moon.flattening == (
         0.0012)
     # version 3 has the delta v per year without the common node turn and
@@ -384,7 +395,7 @@ def test_schema_version_is_checked(tmp_path):
     # not from the fit over all the samples: a run of them must not resume
     # with the new delta v. A version from a later program is not read
     # either
-    for version in (3, 4, 6):
+    for version in (3, 4, 7):
         data["schema_version"] = version
         with pytest.raises(ValueError,
                            match="schema_version %d" % version) as error:
@@ -476,14 +487,15 @@ def test_window_max_fraction_names_the_new_key(tmp_path):
     assert "delta_v.harmonics" in text
 
 
-def test_config_yaml_gives_the_derivation_of_the_delta_v_limits():
+def test_config_yaml_gives_the_reason_for_the_delta_v_limits():
+    # the limits come from the delta v of a run of 200 designs; the text
+    # gives the percentiles and the old limits as a rate per year
     text = open(config.DEFAULT_CONFIG_FILE, encoding="utf-8").read()
-    assert "1.0 * 365.25 / 14 = 26.09" in text
-    assert "0.1 * 365.25 / 14 = 2.609" in text
-    # the rounded values are the old limits within 3 significant figures
+    assert "0.42 / 0.77 / 1.63 /" in text
+    assert "26.1 km/s per year" in text
     s = config.read_settings(config.DEFAULT_CONFIG_FILE)
-    assert s.constraints.max_dv_per_year == float("%.3g" % (1.0 * 365.25 / 14))
-    assert s.results.max_dv_per_year == float("%.3g" % (0.1 * 365.25 / 14))
+    # the results filter is deliberately tighter than the constraint
+    assert s.results.max_dv_per_year < s.constraints.max_dv_per_year
 
 
 def test_diff_of_equal_settings_is_empty(tmp_path):
@@ -498,14 +510,14 @@ def test_diff_gives_each_changed_key_in_field_order():
     a = config.read_settings(config.DEFAULT_CONFIG_FILE)
     b = a.model_copy(deep=True)
     b.results.theta = 2.0
-    b.simulation.duration = 3600.0
-    b.optimiser.bounds.a = (6000.0, 50000.0)
+    b.simulation.duration_days = 0.5
+    b.optimiser.bounds.a = (6000.0, 30000.0)
     b.optimiser.termination.period = 10
     b.orekit.jvm_max_heap = None
     assert config.diff_settings(a, b) == [
-        ("simulation.duration", 1209600.0, 3600.0),
+        ("simulation.duration_days", 14.0, 0.5),
         ("orekit.jvm_max_heap", "2048m", None),
-        ("optimiser.bounds.a", (5000.0, 50000.0), (6000.0, 50000.0)),
+        ("optimiser.bounds.a", (5000.0, 30000.0), (6000.0, 30000.0)),
         ("optimiser.termination.period", 30, 10),
         ("results.theta", 0.5, 2.0),
     ]
@@ -552,21 +564,24 @@ def test_shared_settings_are_restored(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# simulation.duration and constraints.max_coverage_gap
+# simulation.duration_days and constraints.max_coverage_gap
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("duration", [900.0, 1799.9])
-def test_duration_must_be_at_least_two_steps(tmp_path, duration):
+# with step_size 900 s, two steps are 1800 s = 1 / 48 day
+@pytest.mark.parametrize("days", [900.0 / 86400.0, 1799.9 / 86400.0])
+def test_duration_must_be_at_least_two_steps(tmp_path, days):
     with pytest.raises(ValidationError, match="2 \\* step_size"):
-        config.read_settings(changed(tmp_path, ("simulation", "duration"),
-                                     duration))
+        config.read_settings(changed(tmp_path,
+                                     ("simulation", "duration_days"), days))
 
 
-@pytest.mark.parametrize("duration", [1800.0, 2419200.0])
-def test_duration_of_two_steps_or_more_is_accepted(tmp_path, duration):
-    # 2419200.0 is 28 days, the value that config.yaml suggests
-    s = config.read_settings(changed(tmp_path, ("simulation", "duration"),
-                                     duration))
-    assert s.simulation.duration == duration
+@pytest.mark.parametrize("days, seconds", [(1.0 / 48.0, 1800.0),
+                                           (14.0, 1209600.0),
+                                           (28.0, 2419200.0)])
+def test_duration_in_days_is_converted_to_seconds(tmp_path, days, seconds):
+    s = config.read_settings(changed(tmp_path,
+                                     ("simulation", "duration_days"), days))
+    assert s.simulation.duration_days == days
+    assert s.simulation.duration == seconds
 
 
 def test_duration_is_checked_on_assignment():
@@ -574,18 +589,43 @@ def test_duration_is_checked_on_assignment():
     # value, so a refused value stays in the object
     s = config.read_settings(config.DEFAULT_CONFIG_FILE)
     with pytest.raises(ValidationError, match="2 \\* step_size"):
-        s.simulation.duration = 1.5 * s.simulation.step_size
+        s.simulation.duration_days = 1.5 * s.simulation.step_size / 86400.0
+
+
+def test_duration_in_seconds_names_the_new_key(tmp_path):
+    with pytest.raises(ValidationError) as error:
+        config.read_settings(changed(tmp_path, ("simulation", "duration"),
+                                     1209600.0))
+    assert "simulation.duration_days" in str(error.value)
+
+
+def test_version_5_file_is_converted_to_days(tmp_path):
+    # a stored settings file of version 5 has the duration in seconds;
+    # the objectives are the same, so it is converted and the run resumes
+    data = copy.deepcopy(default_data())
+    data["schema_version"] = 5
+    data["simulation"]["duration"] = data["simulation"].pop(
+        "duration_days") * 86400.0
+    s = config.read_settings(write(tmp_path, data))
+    assert s.simulation.duration_days == 14.0
+    assert s.simulation.duration == 1209600.0
+    # a dump of it is a version 6 file in days
+    path = config.dump_settings(s, str(tmp_path / "again.yaml"))
+    again = yaml.safe_load(open(path, encoding="utf-8"))
+    assert again["schema_version"] == 6
+    assert again["simulation"]["duration_days"] == 14.0
+    assert "duration" not in again["simulation"]
 
 
 def test_config_yaml_documents_duration_and_coverage_gap():
     text = open(config.DEFAULT_CONFIG_FILE, encoding="utf-8").read()
-    assert "2419200.0" in text and "28 days" in text
+    assert "duration_days: 14.0" in text and "DAYS" in text
     assert "2 * step_size" in text
     assert "max_coverage_gap: null" in text
     assert "problem definition" in text
     readme = open(os.path.join(REPO, "README"), encoding="utf-8").read()
     assert "Coverage gaps" in readme and "max_coverage_gap" in readme
-    assert "2419200.0" in readme and "simulation.duration" in readme
+    assert "simulation.duration_days" in readme
     assert "Every design is simulated" in readme
 
 
@@ -674,3 +714,13 @@ def test_apoapsis_limit_must_be_above_the_moon(tmp_path, value):
     data["constraints"]["max_apoapsis"] = value
     with pytest.raises(ValidationError, match="max_apoapsis"):
         config.read_settings(write(tmp_path, data))
+
+
+def test_srp_switch(tmp_path):
+    data = copy.deepcopy(default_data())
+    assert config.read_settings(write(tmp_path, data)).satellite.srp is True
+    data["satellite"]["srp"] = False
+    assert config.read_settings(write(tmp_path, data)).satellite.srp is False
+    # a stored settings file without the key has the pressure, as before
+    del data["satellite"]["srp"]
+    assert config.read_settings(write(tmp_path, data)).satellite.srp is True

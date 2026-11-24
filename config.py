@@ -55,8 +55,13 @@ RUN_SETTINGS_FILE = "settings.yaml"
 #      fit over all the samples, not from the means of a start and an end
 #      window (dv.py); delta_v.window_max_fraction is replaced by
 #      delta_v.harmonics
+#   6  simulation.duration (seconds) is simulation.duration_days (days).
+#      The objectives are the same, so a version 5 file is converted when
+#      it is read (see _from_version_5)
 # A settings file without the key (config.yaml) is read as this version
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+# seconds in one day: simulation.duration_days is converted to seconds
+SECONDS_PER_DAY = 86400.0
 # the first version with the delta v in km/s per year. An older stored
 # run has the delta v in km/s for the run, so its generations cannot be
 # compared with the new values (see read_settings)
@@ -98,8 +103,21 @@ Path = Annotated[str, AfterValidator(_resolve)]
 
 
 class Simulation(_Section):
+    # simulation.duration (seconds) is now simulation.duration_days
+    @model_validator(mode="before")
+    @classmethod
+    def _renamed(cls, data):
+        if isinstance(data, dict) and "duration" in data:
+            raise ValueError(
+                "simulation.duration (seconds) is no longer a setting. Use "
+                "simulation.duration_days (days) instead: for example 14 "
+                "for 1209600 seconds")
+        return data
+
     step_size: Positive
-    duration: Positive
+    # simulated time of each design, in days. The code uses the property
+    # duration (seconds)
+    duration_days: Positive
     initial_date: datetime.datetime
     propagation_chunk_samples: PositiveInt
     points: PositiveInt
@@ -122,10 +140,16 @@ class Simulation(_Section):
     @model_validator(mode="after")
     def _at_least_two_steps(self):
         if self.duration < 2.0 * self.step_size:
-            raise ValueError("duration must be at least 2 * step_size "
-                             "(%r s), so that the run has at least two "
-                             "sample times" % (2.0 * self.step_size, ))
+            raise ValueError("duration_days must be at least 2 * step_size "
+                             "(%r days), so that the run has at least two "
+                             "sample times" %
+                             (2.0 * self.step_size / SECONDS_PER_DAY, ))
         return self
+
+    # the simulated time of each design in seconds, from duration_days
+    @property
+    def duration(self):
+        return self.duration_days * SECONDS_PER_DAY
 
 
 class Moon(_Section):
@@ -155,6 +179,10 @@ class DeltaV(_Section):
 
 class Satellite(_Section):
     mass: Positive
+    # True: the force models include the solar radiation pressure. False:
+    # no solar radiation pressure (srp_area and srp_cr are not used). A
+    # stored settings file without the key has the pressure, as before
+    srp: bool = True
     srp_area: NonNegative
     srp_cr: NonNegative
 
@@ -393,6 +421,19 @@ def check_run_dv_unit(path):
 
 
 # reads and checks a settings file and returns a new Settings object
+# converts the data of a version 5 stored settings file to version 6:
+# simulation.duration (seconds) becomes simulation.duration_days. The
+# objectives of the two versions are the same, so the run can resume
+def _from_version_5(data):
+    simulation = data.get("simulation")
+    if isinstance(simulation, dict) and "duration" in simulation:
+        simulation = dict(simulation)
+        simulation["duration_days"] = (float(simulation.pop("duration"))
+                                       / SECONDS_PER_DAY)
+        data = dict(data, simulation=simulation)
+    return data
+
+
 def read_settings(path):
     path = os.path.abspath(path)
     with open(path, encoding="utf-8") as handle:
@@ -405,7 +446,9 @@ def read_settings(path):
     # has (see dump_settings)
     version = data.pop("schema_version", SCHEMA_VERSION)
     _check_dv_version(path, version)
-    if version != SCHEMA_VERSION:
+    if version == 5:
+        data = _from_version_5(data)
+    elif version != SCHEMA_VERSION:
         raise ValueError("%s: schema_version %r is not supported (this "
                          "program reads version %d)" %
                          (path, version, SCHEMA_VERSION))

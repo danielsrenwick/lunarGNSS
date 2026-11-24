@@ -109,8 +109,9 @@ def test_build_tracks_passes_the_values_to_each_satellite(world, design,
     assert [args[0] for args, _ in seen] == list(orbits)
     for args, kwargs in seen:
         assert args[1] is Moon and args[2] == 250.0
+        # srp is True when the caller does not give it
         assert kwargs == {"integrator": INTEGRATOR, "srpArea": 3.5,
-                          "srpCr": 1.7, "events": EVENTS}
+                          "srpCr": 1.7, "events": EVENTS, "srp": True}
 
 
 def test_advance_propagates_to_the_last_date_and_reads_each_sample(

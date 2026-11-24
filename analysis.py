@@ -111,7 +111,7 @@ def designEvaluation(config, stepSize, points):
         constellations.initialOrbit, Moon, initialDate, times,
         spacecraft.mass, gravityProvider, integrator=settings.integrator,
         srpArea=spacecraft.srp_area, srpCr=spacecraft.srp_cr,
-        events=settings.events)
+        events=settings.events, srp=spacecraft.srp)
 
     states = simulation.propagate_constellation(
         built.tracks, len(built.dates), built.rotations, float(Moon.eqRadius),

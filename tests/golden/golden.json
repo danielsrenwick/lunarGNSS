@@ -6,7 +6,7 @@
  },
  "settings": {
   "simulation.step_size": "900.0",
-  "simulation.duration": "21600.0",
+  "simulation.duration_days": "0.25",
   "simulation.initial_date": "2021-01-01 23:30:00+00:00",
   "simulation.propagation_chunk_samples": "8",
   "simulation.points": "60",

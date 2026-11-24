@@ -121,14 +121,16 @@ Tracks = namedtuple("Tracks", ["tracks", "rotations", "dates"])
 #   times            (T,) sample times in seconds from the start
 #   mass             spacecraft mass (kg)
 #   gravityProvider  orekit_setup.moon_gravity_provider()
-#   integrator, srpArea, srpCr, events
-#                    as for propagator.satellite
+#   integrator, srpArea, srpCr, events, srp
+#                    as for propagator.satellite (srp: True for the solar
+#                    radiation pressure)
 # The propagators are made before the dates, as the old code did
 def build_tracks(initialOrbits, Moon, initialDate, times, mass,
-                 gravityProvider, *, integrator, srpArea, srpCr, events):
+                 gravityProvider, *, integrator, srpArea, srpCr, events,
+                 srp=True):
     satellites = [
         satellite(orbit, Moon, mass, gravityProvider, integrator=integrator,
-                  srpArea=srpArea, srpCr=srpCr, events=events)
+                  srpArea=srpArea, srpCr=srpCr, events=events, srp=srp)
         for orbit in initialOrbits
     ]
     dates = [initialDate.shiftedBy(float(dt)) for dt in times]

@@ -118,7 +118,9 @@ def test_per_generation_normalisation_inverts_order_but_new_code_does_not():
     assert decomp_of(new, 12000.0) == pytest.approx(1.2 * decomp_of(new, 11000.0))
 
 
-def test_proportionally_dominated_designs_always_rank_lower():
+def test_proportionally_dominated_designs_always_rank_lower(monkeypatch):
+    # the synthetic designs have HDoP up to 10, the old limit
+    monkeypatch.setattr(config.settings.constraints, "max_hdop", 10.0)
     # random synthetic generations; each pair (A, B = c * A, c > 1) is put
     # in two different generations with random other designs
     rng = np.random.default_rng(12345)
@@ -172,13 +174,30 @@ def test_decomp_uses_max_of_filtered_designs():
     np.testing.assert_allclose(new['Decomp'].to_numpy(), expected)
 
 
-def test_pbi_is_not_pareto_monotone_in_general():
-    # documents a limit of the method: with theta = 0.5 and these weights a
-    # design with a worse dV can get a LOWER (better) PBI value, because it
-    # is nearer to the weight vector. Consistent normalisation cannot fix this.
+def test_pbi_is_not_pareto_monotone_in_general(monkeypatch):
+    # documents a limit of the method: with theta = 0.5 and unequal weights
+    # (the old default 0.3, 0.3, 0.1, 0.3) a design with a worse dV can get
+    # a LOWER (better) PBI value, because it is nearer to the weight
+    # vector. Consistent normalisation cannot fix this
+    monkeypatch.setattr(config.settings.results, "weights",
+                        (0.3, 0.3, 0.1, 0.3))
     better = np.array([[1.0, 1.0, 0.0, 1.0]])
     worse_dv = np.array([[1.0, 1.0, 0.3, 1.0]])
     assert pbi(worse_dv)[0] < pbi(better)[0]
+
+
+def test_pbi_with_equal_weights_prefers_the_better_design():
+    # with the default equal weights and theta = 0.5, a worse value of one
+    # objective moves d1 by delta / 2 and d2 by at most delta * sqrt(3) / 2,
+    # so the PBI value grows by at least delta * (1 - sqrt(3) / 2) / 2
+    assert config.settings.results.weights == (0.25, 0.25, 0.25, 0.25)
+    assert config.settings.results.theta == 0.5
+    rng = np.random.default_rng(3)
+    for _ in range(200):
+        better = rng.uniform(0.0, 1.0, (1, 4))
+        worse = better.copy()
+        worse[0, rng.integers(4)] += rng.uniform(0.01, 0.5)
+        assert pbi(worse)[0] > pbi(better)[0]
 
 
 # ---------------------------------------------------------------------------

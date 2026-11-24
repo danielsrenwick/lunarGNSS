@@ -23,7 +23,8 @@ import orekit_setup
 # before creating a satellite
 class satellite:
     def __init__(self, initialOrbit, moon, mass, gravityProvider=None,
-                 integrator=None, srpArea=None, srpCr=None, events=None):
+                 integrator=None, srpArea=None, srpCr=None, events=None,
+                 srp=None):
         from org.orekit.propagation import SpacecraftState
         from org.orekit.propagation.numerical import NumericalPropagator
         from org.hipparchus.ode.nonstiff import DormandPrince853Integrator
@@ -43,6 +44,8 @@ class satellite:
             srpCr = settings.satellite.srp_cr
         if events is None:
             events = settings.events
+        if srp is None:
+            srp = settings.satellite.srp
 
         # the old fixed step Runge-Kutta integrator (900 s steps) gave
         # position errors of up to hundreds of km over 14 days for low,
@@ -92,11 +95,13 @@ class satellite:
         # there is no general relativity force model: around the Moon it
         # changed the objectives by less than 1e-9 and cost 3 % of the time
 
-        # solar radiation pressure, with eclipses by the Moon
-        # Assumes a satellite similar to that of Starlink at 2.8 x 1.4 m
-        # (area and coefficient are in the satellite section of config.yaml)
-        self.propagator.addForceModel(
-            orekit_setup.make_srp(sun, moon, srpArea, srpCr, events))
+        # solar radiation pressure, with eclipses by the Moon, if srp is
+        # True (satellite.srp of config.yaml). The satellite is a 12U
+        # CubeSat (area, coefficient and mass are in the satellite section
+        # of config.yaml)
+        if srp:
+            self.propagator.addForceModel(
+                orekit_setup.make_srp(sun, moon, srpArea, srpCr, events))
 
         # stops the propagation if the satellite goes below the lunar
         # surface (see orekit_setup.make_crash_detector)

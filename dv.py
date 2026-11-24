@@ -38,7 +38,7 @@ The steps are:
                             time span it was measured over and multiplied
                             by one year, so the objective is a rate in km/s
                             per year that does not depend on the length of
-                            the run (simulation.duration)
+                            the run (simulation.duration_days)
 """
 import numpy as np
 
@@ -714,7 +714,7 @@ def per_year(dv, times):
 # computes the station-keeping delta v rate of each satellite, in km/s per
 # year: the correction of correction_dv() for the run, converted with
 # per_year(). The arguments are those of correction_dv(). For a drift at a
-# constant rate the rate does not depend on simulation.duration, so the
+# constant rate the rate does not depend on simulation.duration_days, so the
 # limits constraints.max_dv_per_year and results.max_dv_per_year are equally
 # strict for every run length (except for the phase cost, which becomes
 # smaller for a longer run; see correction_dv()).

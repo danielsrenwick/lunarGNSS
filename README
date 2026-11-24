@@ -94,12 +94,11 @@ What each design costs
 ----------------------
 - Every design is simulated, whatever its number of satellites. (Earlier
   runs did not simulate a design with more than 60 satellites and gave it
-  the penalty.) constraints.max_satellites is null by default: there is no
-  limit, and a design with many satellites can be feasible. The number of
-  satellites is still the 4th objective, so the optimiser prefers fewer.
-  With a number, for example 60, a larger design violates constraint
-  g1 = satellites - max_satellites, but it has its real GDOP, HDOP and
-  delta v. A large design is the slowest to simulate, so the workers get
+  the penalty.) constraints.max_satellites is 60 by default: a larger
+  design violates constraint g1 = satellites - max_satellites, but it has
+  its real GDOP, HDOP and delta v. With null there is no limit, and a
+  design with many satellites can be feasible; the number of satellites
+  is still the 4th objective, so the optimiser prefers fewer. A large design is the slowest to simulate, so the workers get
   the designs with the most satellites first (main.simulation_order).
 - constraints.max_apoapsis (default 30000.0 km) limits the apoapsis radius
   a * (1 + e) with the constraint a * (1 + e) / max_apoapsis - 1. The
@@ -110,12 +109,14 @@ What each design costs
   design above the limit is simulated all the same (no special case), so
   CTAEA sees its real values. null removes the limit, as in the original
   problem.
-- The simulated time of each design is simulation.duration, in seconds
-  (14 days = 1209600.0; for 28 days, about one sidereal month, use
-  2419200.0). The DOP sample times are 0, step_size, ... below duration,
-  the propagation chunks and the delta v fit follow from them, and the
-  cost of a design grows linearly with the duration. duration must be at
-  least 2 * step_size.
+- The simulated time of each design is simulation.duration_days, in days
+  (default 14; one sidereal month is about 27.3 days). The code converts
+  it to seconds (config.Simulation.duration). The DOP sample times are 0,
+  step_size, ... seconds below that time, the propagation chunks and the
+  delta v fit follow from them, and the cost of a design grows linearly
+  with the duration. It must be at least 2 * step_size. A stored settings
+  file of version 5 has simulation.duration in seconds; it is converted
+  when it is read, so such a run can resume.
 - Each satellite is propagated one day at a time (all the satellites go
   through a day before the next day starts), so a crash into the Moon stops
   the design early. The states at the 900 s sample times come from the
@@ -126,6 +127,15 @@ What each design costs
   spherical Moon. General relativity is not modelled: it changed the
   objectives by less than 1e-9. An event detector stops a satellite that
   goes below the lunar radius (orekit_setup.make_crash_detector).
+- The satellite (section satellite of config.yaml) is a 12U CubeSat of
+  24 kg, 226.3 x 226.3 x 366.0 mm, without deployable solar panels. The
+  solar radiation pressure uses one area for every attitude: one quarter
+  of the surface of the box, 0.1084 m^2 (the mean projected area at a
+  random attitude). Earlier runs used a 250 kg satellite of 3.92 m^2.
+  satellite.srp: false leaves the solar radiation pressure out. In a real
+  Orekit run of 40 designs, this changed the objectives by a median of
+  1e-5 to 1e-4 (at most 1.6 %), gave the same failed designs, and took
+  27 % less time.
 - Two Orekit settings made the propagation 3.7 times faster with the same
   results: the attitude is aligned with the orbit frame (the default
   attitude needed a Moon to Earth frame transform for every state), and
@@ -200,8 +210,11 @@ Version 4 has the delta v without the common turn of the orbits about the
 lunar pole, and with the phase drift of each satellite (see "Station-keeping
 delta v" below). Version 5 has the delta v from a least-squares fit over
 all the samples, and delta_v.harmonics in place of
-delta_v.window_max_fraction. main.py does not read a settings.yaml of
-another version, so a run of version 3 or 4 cannot resume: start it
+delta_v.window_max_fraction. Version 6 has simulation.duration_days in
+days in place of simulation.duration in seconds; the objectives are the
+same, so main.py converts a version 5 file when it reads it.
+main.py does not read a settings.yaml of another version, so a run of
+version 3 or 4 cannot resume: start it
 again. For a run
 stored with version 1 or 2, main.py --resume and dataPrep.py stop with
 OldDeltaVError: the delta v definition changed from km/s per run to km/s
@@ -327,9 +340,13 @@ first to the last sample and multiplies it by one year (365.25 days).
 For a drift at a constant rate, a run of 28 days thus gives the same
 value as a run of 14 days, so constraints.max_dv_per_year and
 results.max_dv_per_year are equally strict for every
-simulation.duration. The defaults are the old limits for a 14-day run:
-1.0 km/s * 365.25 / 14 = 26.1 km/s per year for the optimiser and
-0.1 km/s * 365.25 / 14 = 2.61 km/s per year for dataPrep.py. A satellite
+simulation.duration_days. The defaults are 3.0 km/s per year for the
+optimiser and 1.0 km/s per year for dataPrep.py. In a run of 200
+designs, the designs below an apoapsis of 30,000 km had a median of 1.63
+and a 75th percentile of 2.59 km/s per year. (The old limits, 1.0 and
+0.1 km/s for a 14-day run, are 26.1 and 2.61 km/s per year; 26.1 removed
+no design.) The model puts every element back to its start value, so the
+values are an upper limit, larger than real lunar budgets. A satellite
 whose orbit is no longer a closed ellipse still gets the penalty
 (constraints.penalty), which is not scaled. The dV column of
 results.csv is in km/s per year too.

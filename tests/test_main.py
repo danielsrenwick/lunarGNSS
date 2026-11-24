@@ -28,8 +28,8 @@ TESTS = os.path.dirname(os.path.abspath(__file__))
 
 # Most tests here check the problem of the earlier runs: the satellite
 # limit of 60 (constraint g1 = satellites - 60) and no apoapsis limit. The
-# tests of the problem with the defaults of config.yaml (max_satellites
-# None, max_apoapsis 30000) set them themselves.
+# tests of the problem without the satellite limit or with the apoapsis
+# limit of config.yaml (30000 km) set them themselves.
 @pytest.fixture(autouse=True)
 def _satellite_limit_60(monkeypatch):
     monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
@@ -163,7 +163,7 @@ def test_problem_bounds_unchanged(main):
     np.testing.assert_array_equal(problem.xl,
                                   [5000.0, 0.0, 0.0, 0.0, 2.5, 2.5, 0])
     np.testing.assert_array_equal(problem.xu,
-                                  [50000.0, 0.5, 90.0, 360.0, 10.5, 10.5, 1])
+                                  [30000.0, 0.5, 90.0, 360.0, 10.5, 10.5, 1])
 
 
 def test_constraints_use_config(main, monkeypatch):
@@ -1238,9 +1238,8 @@ def test_parse_args_tells_which_options_were_given(main):
 
 
 def test_new_run_stores_its_settings(main, monkeypatch, tmp_path):
-    # main() reads config.yaml, which has no satellite limit and an
+    # main() reads config.yaml, which has a satellite limit of 60 and an
     # apoapsis limit of 30000 km
-    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
     monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
     recording_results(main, monkeypatch)
     target = tmp_path / "run"
@@ -1286,9 +1285,8 @@ def remove_generations(folder):
 
 def test_new_run_in_a_folder_of_the_same_settings(main, monkeypatch,
                                                   tmp_path):
-    # main() reads config.yaml, which has no satellite limit and an
+    # main() reads config.yaml, which has a satellite limit of 60 and an
     # apoapsis limit of 30000 km
-    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
     monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
     # a folder with the same settings and no saved generation (a run that
     # stopped in its first generation) can take a new run

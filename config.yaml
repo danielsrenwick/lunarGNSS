@@ -17,14 +17,14 @@
 simulation:
   # time between DOP samples (the integrator chooses its own steps)
   step_size: 900.0
-  # simulated time of each design, in seconds (here 14 days = 14 * 86400 s).
-  # The DOP is sampled at 0, step_size, 2 * step_size, ... below duration,
-  # and the station-keeping delta v compares the mean elements at the start
-  # with those at the end of this time (and is then scaled to one year).
-  # It must be at least 2 * step_size.
-  # A longer time costs proportionally more simulation time per design. For
-  # one sidereal month (about 27.3 days), use 28 days: 2419200.0
-  duration: 1209600.0
+  # simulated time of each design, in DAYS (converted to seconds in the
+  # code). The DOP is sampled at 0, step_size, 2 * step_size, ... seconds
+  # below this time, and the station-keeping delta v is the drift of the
+  # elements over this time (then scaled to one year). It must be at least
+  # 2 * step_size. A longer time costs proportionally more simulation time
+  # per design. One sidereal month is about 27.3 days: 28 separates the
+  # monthly Earth-driven variation from the drift better than 14
+  duration_days: 14.0
   # start date of each simulation (UTC)
   initial_date: 2021-01-01T23:30:00Z
   # number of sample times in each propagation chunk: all the satellites
@@ -60,12 +60,31 @@ delta_v:
   harmonics: 2
 
 # ---------------------------------------------------------------------------
-# Satellite: assumes a satellite similar to Starlink, 2.8 x 1.4 m
+# Satellite: a 12U CubeSat, 226.3 x 226.3 x 366.0 mm (the 12U envelope of
+# the CubeSat Design Specification), without deployable solar panels
 # ---------------------------------------------------------------------------
 satellite:
-  mass: 250.0        # kg
-  srp_area: 3.92     # m^2, cross-section for solar radiation pressure
-  srp_cr: 1.8        # radiation pressure coefficient
+  # kg, the largest mass of a 12U CubeSat in the CubeSat Design
+  # Specification
+  mass: 24.0
+  # true: include the solar radiation pressure. For this CubeSat it is
+  # about 4000 times smaller than the tidal pull of the Earth at
+  # a = 10,000 km. In a real Orekit run of 40 designs, false (no pressure)
+  # changed the objectives by a median of 1e-5 to 1e-4 (at most 1.6 %, the
+  # GDoP of one design), gave the same failed designs, and took 27 % less
+  # time (27.3 s against 37.3 s). false is good for a fast search; use
+  # true for the final results. srp_area and srp_cr are not used if false
+  srp: true
+  # m^2, cross-section for solar radiation pressure. The model is a
+  # sphere ("cannonball"): one area for every attitude. For a convex body
+  # at a random attitude, the mean projected area is one quarter of its
+  # surface (Cauchy's formula): the box has 2 * 0.2263 * 0.2263
+  # + 4 * 0.2263 * 0.366 = 0.4337 m^2, and 0.4337 / 4 = 0.1084 m^2. (The
+  # largest face is 0.0828 m^2.) Add the area of deployable solar panels
+  # if the satellite has them
+  srp_area: 0.1084
+  # radiation pressure coefficient (1 for a black body, 2 for a mirror)
+  srp_cr: 1.8
 
 # ---------------------------------------------------------------------------
 # Integrator (adaptive Dormand-Prince 8(5,3))
@@ -122,22 +141,30 @@ constraints:
   # for every objective of a design whose simulation fails
   penalty: 1.0e6
   # largest number of satellites of a feasible design.
-  #   null (default): no limit. Every design is simulated and can be
-  #     feasible, whatever its number of satellites. The number of
-  #     satellites is still the 4th objective, so the optimiser prefers
-  #     fewer satellites. There is no constraint g1.
-  #   a whole number, for example 60: constraint g1 = satellites -
-  #     max_satellites, so a larger design is simulated but infeasible.
-  #     The runs before this setting existed used 60.
-  max_satellites: null
+  #   a whole number (default 60, as in the original runs): constraint
+  #     g1 = satellites - max_satellites, so a larger design is simulated
+  #     but infeasible.
+  #   null: no limit. Every design is simulated and can be feasible,
+  #     whatever its number of satellites. The number of satellites is
+  #     still the 4th objective, so the optimiser prefers fewer
+  #     satellites. There is no constraint g1.
+  max_satellites: 60
   max_gdop: 10.0
-  max_hdop: 10.0
+  # HDoP is never larger than GDoP, so a limit of 10 never acted. In a run
+  # of 200 designs, 26 of the 27 designs with GDoP <= 10 (and an apoapsis
+  # below 30,000 km) had HDoP <= 2.7, and one had 8.2
+  max_hdop: 4.0
   # limit of the mean station-keeping delta v rate, in km/s per year. The
   # delta v is the correction for the run divided by the run time and
   # multiplied by one year (365.25 days), so the limit does not change with
-  # simulation.duration. The old limit was 1.0 km/s for a 14-day run:
-  # 1.0 * 365.25 / 14 = 26.09, rounded to 26.1 km/s per year
-  max_dv_per_year: 26.1
+  # simulation.duration_days. The model puts every element back to its
+  # start value, so the values are an upper limit, larger than real lunar
+  # budgets (tens to hundreds of m/s per year). In a run of 200 designs,
+  # the designs below an apoapsis of 30,000 km had 0.42 / 0.77 / 1.63 /
+  # 2.59 / 3.58 km/s per year at the 10th / 25th / 50th / 75th / 90th
+  # percentiles. 3.0 removes the worst fifth. (The limit of the original
+  # runs, 1.0 km/s for 14 days, is 26.1 km/s per year and removed nothing)
+  max_dv_per_year: 3.0
   # largest permitted fraction of the (time, surface point) DOP samples
   # without a GDoP or HDoP value (coverage gaps: fewer than four visible
   # satellites, or a singular geometry).
@@ -177,7 +204,8 @@ optimiser:
     seed: 1
   # range of each design variable [lower, upper]
   bounds:
-    a: [5000.0, 50000.0]    # semi-major axis, km
+    a: [5000.0, 30000.0]    # semi-major axis, km (above 30000 km every
+                            # design violates constraints.max_apoapsis)
     e: [0.0, 0.5]           # eccentricity
     i: [0.0, 90.0]          # inclination, deg
     aop: [0.0, 360.0]       # argument of periapsis, deg
@@ -230,12 +258,12 @@ results:
   # ignore the first generations, as the population is still mostly random
   first_generation: 6
   # filter on the delta v rate in km/s per year, deliberately tighter than
-  # the optimiser constraint. The old filter was 0.1 km/s for a 14-day run:
-  # 0.1 * 365.25 / 14 = 2.609, rounded to 2.61 km/s per year
-  max_dv_per_year: 2.61
+  # the optimiser constraint (3.0): about the best third of the designs of
+  # a run of 200 (25th percentile 0.77, median 1.63 km/s per year)
+  max_dv_per_year: 1.0
   # weights for the relative impact of each objective (GDoP, HDoP, dV, T);
-  # delta v is assumed to be the least important
-  weights: [0.3, 0.3, 0.1, 0.3]
+  # all four count the same
+  weights: [0.25, 0.25, 0.25, 0.25]
   # penalty factor of the PBI decomposition for the distance away from the
   # weight vector
   theta: 0.5

@@ -246,7 +246,7 @@ def test_all_settings_are_arguments(world, monkeypatch):
     forbid_settings(monkeypatch, propagator, orekit_setup)
 
     sat = satellite(orbit, Moon, 99.0, object(), integrator=integrator,
-                    srpArea=1.5, srpCr=1.2, events=events)
+                    srpArea=1.5, srpCr=1.2, events=events, srp=True)
 
     assert sat.integrator.minStep == 0.5
     assert sat.integrator.maxStep == 120.0
@@ -272,3 +272,27 @@ def test_settings_are_the_default(world):
     assert srp.spacecraft.cr == config.settings.satellite.srp_cr
     detector = sat.propagator.event_detectors[0]
     assert detector.threshold == config.settings.events.crash_threshold
+
+
+def test_srp_switch_leaves_the_pressure_out(world):
+    from propagator import satellite
+    Moon = _moon()
+    on = satellite(_orbit(Moon), Moon, 24.0, object(), srp=True)
+    off = satellite(_orbit(Moon), Moon, 24.0, object(), srp=False)
+    names = [type(m).__name__ for m in on.propagator.force_models]
+    assert names[-1] == "RadiationPressureModel"
+    # the same force models, without the pressure
+    assert [type(m).__name__ for m in off.propagator.force_models] == (
+        names[:-1])
+    # the crash detector is still there
+    assert len(off.propagator.event_detectors) == 1
+
+
+def test_srp_switch_defaults_to_the_settings(world, monkeypatch):
+    from propagator import satellite
+    Moon = _moon()
+    assert config.settings.satellite.srp is True
+    monkeypatch.setattr(config.settings.satellite, "srp", False)
+    sat = satellite(_orbit(Moon), Moon, 24.0, object())
+    assert "RadiationPressureModel" not in [
+        type(m).__name__ for m in sat.propagator.force_models]

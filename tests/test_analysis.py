@@ -41,7 +41,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(config.settings.orekit, "data_file", str(archive))
     monkeypatch.setattr(config.settings.gravity, "data_dir", str(gravity))
     # 6 hours keeps the pure Python fake fast
-    monkeypatch.setattr(config.settings.simulation, "duration", 6 * 3600.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 0.25)  # 6 h
     return install_fake_orekit(monkeypatch)
 
 
@@ -148,7 +148,7 @@ def test_dop_uses_body_frame_positions(world, monkeypatch):
 
     world.frame_transform_hook = rotate
     # long enough for a visible rotation
-    monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 2.0)
     calls = record_compute_dop(monkeypatch)
     analysis.constellationAnalysis(DESIGN, 3600.0, POINTS)
 
@@ -179,7 +179,7 @@ def test_penalty_on_crash_below_surface(world):
 def test_dv_is_zero_for_unperturbed_two_body_orbits(world, monkeypatch):
     # four days: about three orbital periods (about 33 h at a = 12000 km),
     # so the fit of the elements has the orbital harmonics
-    monkeypatch.setattr(config.settings.simulation, "duration", 4 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 4.0)
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     assert result[2] == pytest.approx(0.0, abs=1e-9)
 
@@ -228,7 +228,7 @@ def test_dv_sees_a_raan_change(world, monkeypatch):
     """A RAAN drift of one plane relative to the others costs delta v (the
     old |i2 - i1| model gave 0). Planes 2 and 3 of 3 drift in opposite
     directions; plane 1 does not drift."""
-    monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 2.0)
     shift = math.radians(1.0)
     # the last sample is one step before DURATION
     span = config.settings.simulation.duration - STEP
@@ -252,7 +252,7 @@ def test_dv_sees_a_raan_change(world, monkeypatch):
 def test_dv_of_a_common_raan_change_is_zero(world, monkeypatch):
     """All the planes drift together about the pole: the Walker pattern
     stays the same, so no delta v is needed."""
-    monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 2.0)
     span = config.settings.simulation.duration - STEP
     linear_raan_drift_hook(world, math.radians(1.0), span)
     design = [6000.0, 0.0, 55.0, 0.0, 3, 3, 0.0]
@@ -484,6 +484,7 @@ def test_constellation_analysis_passes_the_settings_down(world, monkeypatch):
     monkeypatch.setattr(s.satellite, "mass", 321.0)
     monkeypatch.setattr(s.satellite, "srp_area", 2.5)
     monkeypatch.setattr(s.satellite, "srp_cr", 1.4)
+    monkeypatch.setattr(s.satellite, "srp", False)
     seen = {}
 
     def spy(module, name):
@@ -529,7 +530,7 @@ def test_constellation_analysis_passes_the_settings_down(world, monkeypatch):
     np.testing.assert_array_equal(
         args[3], np.arange(0.0, s.simulation.duration, STEP))
     assert kwargs == {"integrator": s.integrator, "srpArea": 2.5,
-                      "srpCr": 1.4, "events": s.events}
+                      "srpCr": 1.4, "events": s.events, "srp": False}
     assert len(seen["satellite"]) == N_SATS
 
     (args, kwargs), = seen["propagate_constellation"]
@@ -614,7 +615,7 @@ def test_a_non_default_duration_flows_through_the_whole_calculation(
     # itself is not a sample); chunks of 4 samples give 3 chunks
     import orekit_tracks
     import simulation
-    monkeypatch.setattr(config.settings.simulation, "duration", 9450.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 9450.0 / 86400.0)
     monkeypatch.setattr(config.settings.simulation,
                         "propagation_chunk_samples", 4)
 
@@ -675,7 +676,7 @@ def test_a_non_default_duration_flows_through_the_whole_calculation(
     assert result.outcome == analysis.evaluation.Outcome.OK
 
     # another duration gives other values: the run itself changes
-    monkeypatch.setattr(config.settings.simulation, "duration", 4 * 3600.0)
+    monkeypatch.setattr(config.settings.simulation, "duration_days", 4.0 / 24.0)  # 4 h
     del fits[:]
     longer = analysis.designEvaluation(DESIGN, STEP, POINTS)
     np.testing.assert_array_equal(fits[0][0], np.arange(16) * 900.0)
