@@ -44,7 +44,7 @@ import sys
 GRGM1200A_URL = ("https://pds-geosciences.wustl.edu/grail/grail-l-lgrs-5-rdr-v1/"
                  "grail_1001/shadr/gggrx_1200a_sha.tab")
 
-# default output; the file name must match config.GRAVITY_FILE_PATTERN
+# default output; the file name must match gravity.file_pattern in config.yaml
 DEFAULT_OUTPUT = "data/grgm1200a_deg10.gfc"
 
 # conversion factors from the SHADR units to SI (exact powers of ten)

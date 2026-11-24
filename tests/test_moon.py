@@ -14,7 +14,7 @@ def world(monkeypatch):
 
 
 def test_moon_attributes(world, monkeypatch):
-    monkeypatch.setattr(config, "MOON_FLATTENING", 0.002)
+    monkeypatch.setattr(config.settings.moon, "flattening", 0.002)
     from moon import moon
     from org.orekit.bodies import CelestialBodyFactory
     from org.orekit.utils import Constants

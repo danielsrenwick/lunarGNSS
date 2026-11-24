@@ -38,10 +38,10 @@ def world(monkeypatch, tmp_path):
     gravity = tmp_path / "gravity"
     gravity.mkdir()
     (gravity / "grgm1200a_deg10.gfc").write_text("synthetic\n")
-    monkeypatch.setattr(config, "OREKIT_DATA", str(archive))
-    monkeypatch.setattr(config, "GRAVITY_DATA_DIR", str(gravity))
+    monkeypatch.setattr(config.settings.orekit, "data_file", str(archive))
+    monkeypatch.setattr(config.settings.gravity, "data_dir", str(gravity))
     # 6 hours keeps the pure Python fake fast
-    monkeypatch.setattr(config, "DURATION", 6 * 3600.0)
+    monkeypatch.setattr(config.settings.simulation, "duration", 6 * 3600.0)
     return install_fake_orekit(monkeypatch)
 
 
@@ -78,7 +78,7 @@ def test_result_shape_and_types(world):
     # 3 sigma values of DOP are always positive, never 0 (F3)
     assert gdop > 0 and hdop > 0
     # full coverage: no penalty in the statistics
-    assert gdop < config.MAX_GDOP
+    assert gdop < config.settings.constraints.max_gdop
     # HDOP <= GDOP for each sample, so also for the statistic
     assert hdop <= gdop
 
@@ -87,7 +87,7 @@ def test_samples_at_step_size_from_initial_date(world, monkeypatch):
     calls = record_compute_dop(monkeypatch)
     analysis.constellationAnalysis(DESIGN, STEP, POINTS)
 
-    expected = np.arange(0.0, config.DURATION, STEP)
+    expected = np.arange(0.0, config.settings.simulation.duration, STEP)
     # one DOP record per sample date, with every point at once: there is
     # no Python loop over the surface points (P1, P4)
     assert len(calls) == len(expected)
@@ -123,7 +123,7 @@ def chunk_targets(world):
 
 
 def test_propagation_is_date_major_in_chunks(world, monkeypatch):
-    monkeypatch.setattr(config, "PROPAGATION_CHUNK_SAMPLES", 8)
+    monkeypatch.setattr(config.settings.simulation, "propagation_chunk_samples", 8)
     record = []
 
     def hook(propagator, date):
@@ -172,7 +172,7 @@ def test_chunked_states_equal_unchunked_states(world, monkeypatch):
 def test_crash_stops_the_design_early(world, monkeypatch):
     # satellite 2 goes below the surface in the first chunk: no satellite
     # after it in that chunk and no later chunk is propagated
-    monkeypatch.setattr(config, "PROPAGATION_CHUNK_SAMPLES", 8)
+    monkeypatch.setattr(config.settings.simulation, "propagation_chunk_samples", 8)
     props = []
 
     def hook(propagator, date):
@@ -188,7 +188,7 @@ def test_crash_stops_the_design_early(world, monkeypatch):
 
     world.propagate_hook = hook
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.PENALTY] * 4
+    assert result == [config.settings.constraints.penalty] * 4
     _, targets = chunk_targets(world)
     assert targets == [7 * STEP] * 3
 
@@ -196,7 +196,7 @@ def test_crash_stops_the_design_early(world, monkeypatch):
 def test_crash_detector_stop_gives_penalty(world, monkeypatch):
     # a propagation that ends before its target was stopped by the crash
     # detector (see orekit_setup.make_crash_detector)
-    monkeypatch.setattr(config, "PROPAGATION_CHUNK_SAMPLES", 8)
+    monkeypatch.setattr(config.settings.simulation, "propagation_chunk_samples", 8)
 
     def hook(propagator, date):
         state = propagator.getInitialState()
@@ -205,7 +205,7 @@ def test_crash_detector_stop_gives_penalty(world, monkeypatch):
 
     world.propagate_hook = hook
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.PENALTY] * 4
+    assert result == [config.settings.constraints.penalty] * 4
     # the first satellite stopped, so nothing else was propagated
     _, targets = chunk_targets(world)
     assert targets == [7 * STEP]
@@ -265,13 +265,13 @@ def test_body_rotations_from_static_transforms(world):
 def test_elevation_mask_changes_visibility(world, monkeypatch):
     calls = record_compute_dop(monkeypatch)
 
-    monkeypatch.setattr(config, "MIN_ELEVATION_DEG", 0.0)
+    monkeypatch.setattr(config.settings.simulation, "min_elevation_deg", 0.0)
     result0 = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     visible0 = sum(int(c["n_visible"].sum()) for c in calls)
     assert all(c["min_elevation"] == 0.0 for c in calls)
 
     del calls[:]
-    monkeypatch.setattr(config, "MIN_ELEVATION_DEG", 10.0)
+    monkeypatch.setattr(config.settings.simulation, "min_elevation_deg", 10.0)
     result10 = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     visible10 = sum(int(c["n_visible"].sum()) for c in calls)
     assert all(c["min_elevation"] == pytest.approx(math.radians(10.0))
@@ -299,7 +299,7 @@ def test_dop_uses_body_frame_positions(world, monkeypatch):
 
     world.frame_transform_hook = rotate
     # long enough for a visible rotation
-    monkeypatch.setattr(config, "DURATION", 2 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
     calls = record_compute_dop(monkeypatch)
     analysis.constellationAnalysis(DESIGN, 3600.0, POINTS)
 
@@ -317,7 +317,7 @@ def test_dop_uses_body_frame_positions(world, monkeypatch):
 def test_penalty_on_propagation_error(world):
     world.propagate_error = JException("integration failed")
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.PENALTY] * 4
+    assert result == [config.settings.constraints.penalty] * 4
 
 
 def test_penalty_on_late_propagation_error_of_one_satellite(world):
@@ -334,14 +334,14 @@ def test_penalty_on_late_propagation_error_of_one_satellite(world):
 
     world.propagate_hook = hook
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result == [config.PENALTY] * 4
+    assert result == [config.settings.constraints.penalty] * 4
 
 
 def test_penalty_on_crash_below_surface(world):
     # semi-major axis 1500 km is inside the Moon (radius 1737.4 km)
     design = [1500.0, 0.0, 30.0, 0.0, 3, 3, 0.0]
     result = analysis.constellationAnalysis(design, STEP, POINTS)
-    assert result == [config.PENALTY] * 4
+    assert result == [config.settings.constraints.penalty] * 4
 
 
 def test_penalty_on_crash_during_run(world):
@@ -358,7 +358,7 @@ def test_penalty_on_crash_during_run(world):
     world.propagate_hook = hook
     result = analysis.constellationAnalysis(
         [2000.0, 0.0, 30.0, 0.0, 3, 3, 0.0], STEP, POINTS)
-    assert result == [config.PENALTY] * 4
+    assert result == [config.settings.constraints.penalty] * 4
 
 
 def test_failure_flag_is_explicit():
@@ -379,7 +379,7 @@ def test_failure_flag_is_explicit():
 def test_dv_is_zero_for_unperturbed_two_body_orbits(world, monkeypatch):
     # four days: about three orbital periods (about 33 h at a = 12000 km),
     # so the start and end averaging windows do not overlap
-    monkeypatch.setattr(config, "DURATION", 4 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration", 4 * 86400.0)
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     assert result[2] == pytest.approx(0.0, abs=1e-9)
 
@@ -411,10 +411,10 @@ def expected_raan_drift_dv(mu, a, inc, shift):
 
 def test_dv_sees_a_raan_change(world, monkeypatch):
     """A pure RAAN drift costs delta v (the old |i2 - i1| model gave 0)."""
-    monkeypatch.setattr(config, "DURATION", 2 * 86400.0)
+    monkeypatch.setattr(config.settings.simulation, "duration", 2 * 86400.0)
     shift = math.radians(1.0)
     # the last sample is one step before DURATION
-    span = config.DURATION - STEP
+    span = config.settings.simulation.duration - STEP
     linear_raan_drift_hook(world, shift, span)
     design = [6000.0, 0.0, 55.0, 0.0, 3, 3, 0.0]
     result = analysis.constellationAnalysis(design, STEP, POINTS)
@@ -433,13 +433,13 @@ def test_dv_not_zero_when_period_longer_than_run(world):
     a delta v of exactly 0. The default world runs for 6 hours, and the
     period of DESIGN (a = 12000 km) is about 33 hours."""
     shift = math.radians(0.2)
-    span = config.DURATION - STEP
+    span = config.settings.simulation.duration - STEP
     linear_raan_drift_hook(world, shift, span)
     design = [12000.0, 0.0, 55.0, 0.0, 3, 3, 0.0]
     result = analysis.constellationAnalysis(design, STEP, POINTS)
 
     mu = world.instances("KeplerianOrbit")[0].mu
-    assert 2 * math.pi * math.sqrt((12000.0e3)**3 / mu) > config.DURATION
+    assert 2 * math.pi * math.sqrt((12000.0e3)**3 / mu) > config.settings.simulation.duration
     expected = expected_raan_drift_dv(mu, 12000.0e3, math.radians(55.0),
                                       shift)
     assert result[2] > 0.0
@@ -478,7 +478,7 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
     mu = 4.9028e12
     a = a_km * 1e3
     inc = math.radians(45.0)
-    times = np.arange(0.0, config.DURATION, config.STEP_SIZE)
+    times = np.arange(0.0, config.settings.simulation.duration, config.settings.simulation.step_size)
     span = times[-1] - times[0]
     # 1 deg of RAAN over the span from the first to the last sample
     shift = math.radians(1.0)
@@ -545,7 +545,7 @@ def test_nan_dv_gets_penalty(world, monkeypatch):
         analysis.dv, "calc_dv",
         lambda *args: np.array([np.nan] + [0.0] * (N_SATS - 1)))
     result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
-    assert result[2] == pytest.approx(config.PENALTY / N_SATS)
+    assert result[2] == pytest.approx(config.settings.constraints.penalty / N_SATS)
 
 
 def test_gravity_field_loaded_once_and_shared(world):
@@ -556,7 +556,7 @@ def test_gravity_field_loaded_once_and_shared(world):
     assert world.provider_loads == 1
     readers = world.gravity_readers
     assert len(readers) == 1
-    assert readers[0].supportedNames == config.GRAVITY_FILE_PATTERN
+    assert readers[0].supportedNames == config.settings.gravity.file_pattern
     models = world.instances("HolmesFeatherstoneAttractionModel")
     assert len(models) == 2 * N_SATS
     assert len(set(id(m.provider) for m in models)) == 1
@@ -571,14 +571,14 @@ def test_jvm_started_once(world):
     calls = world.calls_to("orekit_jpype.initVM")
     assert len(calls) == 1
     assert calls[0].kwargs == {
-        "vmargs": "--enable-native-access=ALL-UNNAMED,-Xmx%s" % config.JVM_MAX_HEAP
+        "vmargs": "--enable-native-access=ALL-UNNAMED,-Xmx%s" % config.settings.orekit.jvm_max_heap
     }
     # the main thread was attached when the JVM started
     assert world.jpype_attached
 
 
 def test_settings_used_for_mass_and_stations(world, monkeypatch):
-    monkeypatch.setattr(config, "SATELLITE_MASS", 123.0)
+    monkeypatch.setattr(config.settings.satellite, "mass", 123.0)
     analysis.constellationAnalysis(DESIGN, STEP, POINTS)
     masses = set(s.mass for s in world.instances("SpacecraftState")
                  if s.args[1:] == (123.0, ))

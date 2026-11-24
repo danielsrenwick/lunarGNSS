@@ -22,8 +22,8 @@ def data_dirs(tmp_path, monkeypatch):
     gravity_dir = tmp_path / "data"
     gravity_dir.mkdir()
     (gravity_dir / GRAVITY_FILE).write_text("synthetic\n")
-    monkeypatch.setattr(config, "OREKIT_DATA", str(archive))
-    monkeypatch.setattr(config, "GRAVITY_DATA_DIR", str(gravity_dir))
+    monkeypatch.setattr(config.settings.orekit, "data_file", str(archive))
+    monkeypatch.setattr(config.settings.gravity, "data_dir", str(gravity_dir))
     return archive, gravity_dir
 
 
@@ -65,7 +65,7 @@ def test_no_jcc_backend_left():
 # init_orekit(): JVM start and heap cap
 # ---------------------------------------------------------------------------
 def test_heap_cap_from_config(setup, world, monkeypatch):
-    monkeypatch.setattr(config, "JVM_MAX_HEAP", "1536m")
+    monkeypatch.setattr(config.settings.orekit, "jvm_max_heap", "1536m")
     assert setup.init_orekit() is None
     calls = world.calls_to("orekit_jpype.initVM")
     assert len(calls) == 1
@@ -198,7 +198,7 @@ def test_loads_archive_not_pip_orekitdata(setup, world):
 
 
 def test_missing_gravity_folder_raises(setup, world, monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "GRAVITY_DATA_DIR", str(tmp_path / "none"))
+    monkeypatch.setattr(config.settings.gravity, "data_dir", str(tmp_path / "none"))
     with pytest.raises(FileNotFoundError, match="gravity"):
         setup.init_orekit()
     assert world.calls_to("orekit_jpype.initVM") == []
@@ -213,7 +213,7 @@ def test_missing_gravity_file_raises(setup, world, data_dirs):
 
 
 def test_missing_orekit_data_raises(setup, world, monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "OREKIT_DATA", str(tmp_path / "none.zip"))
+    monkeypatch.setattr(config.settings.orekit, "data_file", str(tmp_path / "none.zip"))
     with pytest.raises(FileNotFoundError, match="Orekit data"):
         setup.init_orekit()
     assert world.calls_to("orekit_jpype.initVM") == []
@@ -221,7 +221,7 @@ def test_missing_orekit_data_raises(setup, world, monkeypatch, tmp_path):
 
 def test_gravity_pattern_matches_only_lunar_file():
     import re
-    pattern = re.compile(config.GRAVITY_FILE_PATTERN)
+    pattern = re.compile(config.settings.gravity.file_pattern)
     assert pattern.match(GRAVITY_FILE)
     # the Earth field inside orekit-data.zip must not match (F1)
     assert not pattern.match("eigen-6s4-v2.gfc")
@@ -275,11 +275,11 @@ def test_moon_gravity_provider_uses_lunar_icgem_reader(setup, world):
     readers = provider.readers
     assert len(readers) == 1
     assert type(readers[0]).__name__ == "ICGEMFormatReader"
-    assert readers[0].supportedNames == config.GRAVITY_FILE_PATTERN
+    assert readers[0].supportedNames == config.settings.gravity.file_pattern
     assert readers[0].missingCoefficientsAllowed is False
 
     load_call = world.calls_to("GravityFieldFactory.getNormalizedProvider")[0]
-    assert load_call.args == (config.GRAVITY_DEGREE, config.GRAVITY_ORDER)
+    assert load_call.args == (config.settings.gravity.degree, config.settings.gravity.order)
     # the JVM is started on demand
     assert len(world.calls_to("orekit_jpype.initVM")) == 1
 
@@ -360,17 +360,17 @@ def test_make_srp_uses_conical_shadow_of_spherical_moon(setup, world):
     # the eclipse boundaries are checked at the settings of config.py, not
     # at the Orekit defaults (60 s and 1e-7 s)
     detection = flux.getEventDetectionSettings()
-    assert detection.maxCheck == config.ECLIPSE_MAX_CHECK
-    assert detection.threshold == config.ECLIPSE_THRESHOLD
-    assert detection.maxIter == setup.ECLIPSE_MAX_ITERATIONS
+    assert detection.maxCheck == config.settings.events.eclipse_max_check
+    assert detection.threshold == config.settings.events.eclipse_threshold
+    assert detection.maxIter == config.settings.events.eclipse_max_iterations
     # the old ellipsoid model is no longer used
     assert world.instances("SolarRadiationPressure") == []
 
 
 def test_make_srp_follows_eclipse_settings(setup, world, monkeypatch):
     from org.orekit.bodies import CelestialBodyFactory
-    monkeypatch.setattr(config, "ECLIPSE_MAX_CHECK", 120.0)
-    monkeypatch.setattr(config, "ECLIPSE_THRESHOLD", 1.0e-5)
+    monkeypatch.setattr(config.settings.events, "eclipse_max_check", 120.0)
+    monkeypatch.setattr(config.settings.events, "eclipse_threshold", 1.0e-5)
     srp = setup.make_srp(CelestialBodyFactory.getSun(), _Moon(), 3.92, 1.8)
     detection = srp.lightFluxModel.getEventDetectionSettings()
     assert detection.maxCheck == 120.0
@@ -385,8 +385,8 @@ def test_solar_flux_reference_is_the_orekit_default(setup):
 
 def test_eclipse_settings_in_config():
     # checks at every integrator step at most, and a boundary to 1 ms
-    assert config.ECLIPSE_MAX_CHECK <= config.MAX_STEP
-    assert 0.0 < config.ECLIPSE_THRESHOLD <= 1.0e-3
+    assert config.settings.events.eclipse_max_check <= config.settings.integrator.max_step
+    assert 0.0 < config.settings.events.eclipse_threshold <= 1.0e-3
 
 
 def test_make_crash_detector(setup, world):
@@ -394,7 +394,7 @@ def test_make_crash_detector(setup, world):
     detector = setup.make_crash_detector(moon)
     assert type(detector.handler).__name__ == "StopOnEvent"
     assert detector.altitude == 0.0
-    assert detector.threshold == setup.CRASH_THRESHOLD
+    assert detector.threshold == config.settings.events.crash_threshold
     assert detector.bodyShape.getEquatorialRadius() == moon.eqRadius
     assert detector.bodyShape.getFlattening() == 0.0
     assert detector.bodyShape.getBodyFrame() is moon.inertialFrame
@@ -428,8 +428,8 @@ def test_time_to_surface():
     # longer because the satellite starts slowly
     assert t(r, 0.0, mu, radius) < _radial_fall_time(r, radius, mu)
     # never less than the minimum, also at and below the surface
-    assert t(radius, 1.0e6, mu, radius) == orekit_setup.CRASH_MIN_CHECK
-    assert t(radius - 10.0, 1.0e6, mu, radius) == orekit_setup.CRASH_MIN_CHECK
+    assert t(radius, 1.0e6, mu, radius) == config.settings.events.crash_min_check
+    assert t(radius - 10.0, 1.0e6, mu, radius) == config.settings.events.crash_min_check
     # faster satellites get shorter intervals
     assert t(r, 2000.0**2, mu, radius) < t(r, 1000.0**2, mu, radius)
 

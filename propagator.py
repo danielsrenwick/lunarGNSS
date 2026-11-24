@@ -1,4 +1,4 @@
-import config
+from config import settings
 import orekit_setup
 
 
@@ -29,15 +29,15 @@ class satellite:
         # position errors of up to hundreds of km over 14 days for low,
         # eccentric orbits. The adaptive Dormand-Prince 8(5,3) integrator
         # instead chooses its own step size to keep the position error near
-        # config.POSITION_TOLERANCE (metres). The DOP sampling interval
-        # (config.STEP_SIZE) is now independent of the integrator steps
+        # settings.integrator.position_tolerance (metres). The DOP sampling interval
+        # (settings.simulation.step_size) is now independent of the integrator steps
         # integrator_tolerances() uses the ToleranceProvider of Orekit 13
         # (see orekit_setup.py). Its two rows are Java double[] arrays
         tolerances = orekit_setup.integrator_tolerances(
-            float(config.POSITION_TOLERANCE), initialOrbit,
+            float(settings.integrator.position_tolerance), initialOrbit,
             OrbitType.CARTESIAN)
         self.integrator = DormandPrince853Integrator(
-            float(config.MIN_STEP), float(config.MAX_STEP), tolerances[0],
+            float(settings.integrator.min_step), float(settings.integrator.max_step), tolerances[0],
             tolerances[1])
 
         self.propagator = NumericalPropagator(self.integrator)
@@ -75,9 +75,9 @@ class satellite:
 
         # solar radiation pressure, with eclipses by the Moon
         # Assumes a satellite similar to that of Starlink at 2.8 x 1.4 m
-        # (area and coefficient are set in config.py)
+        # (area and coefficient are in the satellite section of config.yaml)
         self.propagator.addForceModel(
-            orekit_setup.make_srp(sun, moon, config.SRP_AREA, config.SRP_CR))
+            orekit_setup.make_srp(sun, moon, settings.satellite.srp_area, settings.satellite.srp_cr))
 
         # stops the propagation if the satellite goes below the lunar
         # surface (see orekit_setup.make_crash_detector)

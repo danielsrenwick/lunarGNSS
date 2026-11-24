@@ -156,7 +156,7 @@ def test_constraints_use_config(main, monkeypatch):
     # results of the three designs that are simulated (the second design
     # has 70 satellites and is not simulated)
     results = [[3.0, 2.0, 0.5, 20], [12.0, 11.0, 1.5, 50],
-               [config.PENALTY] * 4]
+               [config.settings.constraints.penalty] * 4]
     seen = []
 
     def pool_handler(x):
@@ -173,28 +173,28 @@ def test_constraints_use_config(main, monkeypatch):
     # only the designs with at most MAX_SATELLITES satellites are simulated
     assert len(seen) == 1
     np.testing.assert_array_equal(seen[0], x[[0, 2, 3]])
-    skipped = [config.PENALTY] * 3 + [70]
+    skipped = [config.settings.constraints.penalty] * 3 + [70]
     np.testing.assert_array_equal(
         out["F"], np.array([results[0], skipped, results[1], results[2]],
                            dtype=float))
     G = out["G"]
     assert G.shape == (4, 4)
     np.testing.assert_allclose(G[:, 0],
-                               [20 - config.MAX_SATELLITES,
-                                70 - config.MAX_SATELLITES,
-                                50 - config.MAX_SATELLITES,
-                                9 - config.MAX_SATELLITES])
+                               [20 - config.settings.constraints.max_satellites,
+                                70 - config.settings.constraints.max_satellites,
+                                50 - config.settings.constraints.max_satellites,
+                                9 - config.settings.constraints.max_satellites])
     # the skipped design: g2 to g4 were not calculated, so they are 0
-    np.testing.assert_allclose(G[:, 1], [3.0 - config.MAX_GDOP, 0.0,
-                                         12.0 - config.MAX_GDOP,
-                                         config.PENALTY - config.MAX_GDOP])
-    np.testing.assert_allclose(G[:, 2], [2.0 - config.MAX_HDOP, 0.0,
-                                         11.0 - config.MAX_HDOP,
-                                         config.PENALTY - config.MAX_HDOP])
+    np.testing.assert_allclose(G[:, 1], [3.0 - config.settings.constraints.max_gdop, 0.0,
+                                         12.0 - config.settings.constraints.max_gdop,
+                                         config.settings.constraints.penalty - config.settings.constraints.max_gdop])
+    np.testing.assert_allclose(G[:, 2], [2.0 - config.settings.constraints.max_hdop, 0.0,
+                                         11.0 - config.settings.constraints.max_hdop,
+                                         config.settings.constraints.penalty - config.settings.constraints.max_hdop])
     np.testing.assert_allclose(
-        G[:, 3], [0.5 - config.MAX_DV_OPTIMISER, 0.0,
-                  1.5 - config.MAX_DV_OPTIMISER,
-                  config.PENALTY - config.MAX_DV_OPTIMISER])
+        G[:, 3], [0.5 - config.settings.constraints.max_dv, 0.0,
+                  1.5 - config.settings.constraints.max_dv,
+                  config.settings.constraints.penalty - config.settings.constraints.max_dv])
     # feasible, infeasible (only g1), infeasible, infeasible
     assert np.all(G[0] <= 0)
     assert G[1, 0] > 0 and np.all(G[1, 1:] == 0)
@@ -210,13 +210,13 @@ def test_designs_with_too_many_satellites_are_not_simulated(main,
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
                   [8000.0, 0.1, 50.0, 0.0, 10, 10, 0.5]])
     out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
-    np.testing.assert_array_equal(out["F"][:, :3], config.PENALTY)
+    np.testing.assert_array_equal(out["F"][:, :3], config.settings.constraints.penalty)
     np.testing.assert_array_equal(out["F"][:, 3], [70, 100])
     # the constraint violation is the number of extra satellites
     np.testing.assert_array_equal(
-        out["G"], [[70 - config.MAX_SATELLITES, 0, 0, 0],
-                   [100 - config.MAX_SATELLITES, 0, 0, 0]])
-    assert main.skipped_result(70) == [config.PENALTY] * 3 + [70.0]
+        out["G"], [[70 - config.settings.constraints.max_satellites, 0, 0, 0],
+                   [100 - config.settings.constraints.max_satellites, 0, 0, 0]])
+    assert main.skipped_result(70) == [config.settings.constraints.penalty] * 3 + [70.0]
 
 
 def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
@@ -230,24 +230,24 @@ def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 6, 10, 0.5]])
     F, G = main.iterationProblem().evaluate(x)
     assert len(seen) == 1
-    np.testing.assert_allclose(G[0], [0.0, 3.0 - config.MAX_GDOP,
-                                      2.0 - config.MAX_HDOP,
-                                      0.5 - config.MAX_DV_OPTIMISER])
+    np.testing.assert_allclose(G[0], [0.0, 3.0 - config.settings.constraints.max_gdop,
+                                      2.0 - config.settings.constraints.max_hdop,
+                                      0.5 - config.settings.constraints.max_dv])
 
 
 def test_constraints_follow_changed_settings(main, monkeypatch):
     monkeypatch.setattr(main, "poolHandler",
                         lambda x: [[3.0, 2.0, 0.5, 20]])
-    monkeypatch.setattr(config, "MAX_GDOP", 2.5)
-    monkeypatch.setattr(config, "MAX_HDOP", 1.0)
-    monkeypatch.setattr(config, "MAX_DV_OPTIMISER", 0.1)
-    monkeypatch.setattr(config, "MAX_SATELLITES", 30)
+    monkeypatch.setattr(config.settings.constraints, "max_gdop", 2.5)
+    monkeypatch.setattr(config.settings.constraints, "max_hdop", 1.0)
+    monkeypatch.setattr(config.settings.constraints, "max_dv", 0.1)
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 30)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]])
     F, G = main.iterationProblem().evaluate(x)
     np.testing.assert_allclose(G[0], [-10.0, 0.5, 1.0, 0.4])
 
     # with a lower limit the same design is not simulated
-    monkeypatch.setattr(config, "MAX_SATELLITES", 10)
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 10)
     F, G = main.iterationProblem().evaluate(x)
     np.testing.assert_allclose(G[0], [10.0, 0.0, 0.0, 0.0])
 
@@ -258,8 +258,8 @@ def test_constraints_follow_changed_settings(main, monkeypatch):
 def test_analyses_uses_step_size_and_points(main, monkeypatch):
     fn, calls = fake_results()
     monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
-    monkeypatch.setattr(config, "STEP_SIZE", 450.0)
-    monkeypatch.setattr(config, "POINTS", 123)
+    monkeypatch.setattr(config.settings.simulation, "step_size", 450.0)
+    monkeypatch.setattr(config.settings.simulation, "points", 123)
     design = [8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]
     assert main.analyses(design) == [2.0, 1.0, 0.01, 20]
     assert calls == [(design, 450.0, 123)]
@@ -271,7 +271,7 @@ def test_analyses_gives_penalty_on_unexpected_error(main, monkeypatch,
         raise ValueError("synthetic failure")
 
     monkeypatch.setattr(main.analysis, "constellationAnalysis", broken)
-    assert main.analyses([1, 2, 3, 4, 5, 6, 7]) == [config.PENALTY] * 4
+    assert main.analyses([1, 2, 3, 4, 5, 6, 7]) == [config.settings.constraints.penalty] * 4
     assert "synthetic failure" in capsys.readouterr().err
 
 
@@ -291,9 +291,9 @@ def test_pool_created_once_with_initializer_and_reused(main, monkeypatch):
     assert len(pools) == 1
     pool = pools[0]
     assert pool.imap_calls == 2
-    assert pool.processes == config.CPUS
+    assert pool.processes == config.settings.parallel.cpus
     assert pool.initializer is main.orekit_setup.init_orekit
-    assert pool.maxtasksperchild == config.MAX_TASKS_PER_CHILD
+    assert pool.maxtasksperchild == config.settings.parallel.max_tasks_per_child
     assert main._test_contexts[0].method in ("forkserver", "spawn")
     # the data files are checked before any worker starts
     assert main._test_checks == [True]
@@ -326,7 +326,7 @@ def test_simulation_order(main):
 
 
 def test_pool_size_from_argument_and_close(main, monkeypatch):
-    monkeypatch.setattr(config, "MAX_TASKS_PER_CHILD", 7)
+    monkeypatch.setattr(config.settings.parallel, "max_tasks_per_child", 7)
     pool = main.get_pool(3)
     assert main.get_pool(5) is pool
     assert pool.processes == 3
@@ -354,8 +354,50 @@ def test_forkserver_preferred(main, monkeypatch):
 def test_parse_args_defaults(main):
     args = main.parse_args([])
     assert args.resume is None
-    assert args.generations_dir == config.GENERATIONS_DIR
-    assert args.cpus == config.CPUS
+    assert args.generations_dir == config.settings.optimiser.generations_dir
+    assert args.cpus == config.settings.parallel.cpus
+
+
+def test_parse_args_loads_the_config_option(main, tmp_path, monkeypatch):
+    import yaml
+    saved = {name: getattr(config.settings, name)
+             for name in config.Settings.model_fields}
+    monkeypatch.delenv(config.CONFIG_ENV, raising=False)
+    data = yaml.safe_load(open(config.DEFAULT_CONFIG_FILE, encoding="utf-8"))
+    data["parallel"]["cpus"] = 3
+    data["optimiser"]["generations_dir"] = "runs"
+    data["optimiser"]["population_size"] = 40
+    path = tmp_path / "small.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    try:
+        args = main.parse_args(["--config", str(path), "--resume", "x.npy"])
+        assert args.config == str(path)
+        assert args.resume == "x.npy"
+        # the defaults come from the file given with --config
+        assert args.cpus == 3
+        assert args.generations_dir == str(tmp_path / "runs")
+        assert config.settings.optimiser.population_size == 40
+        # the worker processes read the same file
+        assert os.environ[config.CONFIG_ENV] == str(path)
+        # an option on the command line still wins
+        assert main.parse_args(["--config", str(path), "--cpus", "5"]).cpus == 5
+    finally:
+        for name, value in saved.items():
+            setattr(config.settings, name, value)
+
+
+def test_problem_and_repair_follow_the_bounds_in_the_settings(main,
+                                                              monkeypatch):
+    bounds = config.settings.optimiser.bounds
+    monkeypatch.setattr(bounds, "a", (6000.0, 20000.0))
+    monkeypatch.setattr(bounds, "s", (2, 5))
+    problem = main.iterationProblem()
+    assert problem.xl[0] == 6000.0 and problem.xu[0] == 20000.0
+    assert problem.xl[4] == 1.5 and problem.xu[4] == 5.5
+    X = np.array([[8000.0, 0.1, 50.0, 0.0, 1.6, 9.9, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 5.4, 2.6, 0.5]])
+    repaired = main.IntegerRepair()._do(problem, X)
+    np.testing.assert_array_equal(repaired[:, 4:6], [[2, 10], [5, 3]])
 
 
 def test_parse_args_options(main):
@@ -487,7 +529,7 @@ def count_skipped(main, monkeypatch):
 
 
 def skipped_designs(skipped):
-    return sum(1 for t in skipped if t > config.MAX_SATELLITES)
+    return sum(1 for t in skipped if t > config.settings.constraints.max_satellites)
 
 
 def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
@@ -511,7 +553,7 @@ def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
     # the repair rounded s and p before the simulation
     for design, _, _ in calls:
         assert design[4] == round(design[4]) and design[5] == round(design[5])
-        assert design[4] * design[5] <= config.MAX_SATELLITES
+        assert design[4] * design[5] <= config.settings.constraints.max_satellites
     pools = [pool for c in main._test_contexts for pool in c.pools]
     assert len(pools) == 1 and pools[0].processes == 2
     # the pool is stopped at the end of the run
@@ -854,7 +896,7 @@ def test_real_pymoo_run_save_load_and_resume(real_main, tmp_path):
     assert all(0 < len(X) < 200 for X in evaluated)
     for X in evaluated:
         _check_population(problem, X)
-        assert np.all(X[:, 4] * X[:, 5] <= config.MAX_SATELLITES)
+        assert np.all(X[:, 4] * X[:, 5] <= config.settings.constraints.max_satellites)
     for X in (run.pop.get("X"), run.da.get("X")):
         _check_population(problem, X)
     # the integer variables take more than one value

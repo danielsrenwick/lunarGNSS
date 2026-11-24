@@ -362,9 +362,9 @@ def test_cli_writes_file(tmp_path):
 
 
 def test_default_output_name_matches_config_pattern():
-    assert re.match(config.GRAVITY_FILE_PATTERN, os.path.basename(sha.DEFAULT_OUTPUT))
-    assert re.match(config.GRAVITY_FILE_PATTERN, os.path.basename(GFC_PATH))
-    assert os.path.dirname(GFC_PATH) == config.GRAVITY_DATA_DIR
+    assert re.match(config.settings.gravity.file_pattern, os.path.basename(sha.DEFAULT_OUTPUT))
+    assert re.match(config.settings.gravity.file_pattern, os.path.basename(GFC_PATH))
+    assert os.path.dirname(GFC_PATH) == config.settings.gravity.data_dir
 
 
 @pytest.mark.shipped_data
@@ -373,9 +373,9 @@ def test_committed_lunar_field_parses_like_orekit():
     # The default run skips it (see pytest.ini); run it with
     #   pytest -m shipped_data
     with open(GFC_PATH, "r") as f:
-        field = parse_icgem_like_orekit(f.read(), config.GRAVITY_DEGREE, config.GRAVITY_ORDER)
+        field = parse_icgem_like_orekit(f.read(), config.settings.gravity.degree, config.settings.gravity.order)
     assert field["ae"] == 1738000.0
     assert field["mu"] == pytest.approx(4.9028e12, rel=1e-4)
-    assert len(field["c"]) == config.GRAVITY_DEGREE + 1
+    assert len(field["c"]) == config.settings.gravity.degree + 1
     # lunar J2 = -sqrt(5) * C20 is about 2.03e-4 (the Earth value is 1.08e-3)
     assert -math.sqrt(5.0) * field["c"][2][0] == pytest.approx(2.03e-4, rel=0.01)

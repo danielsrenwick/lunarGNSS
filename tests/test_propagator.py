@@ -15,8 +15,8 @@ def world(monkeypatch, tmp_path):
     gravity_dir = tmp_path / "data"
     gravity_dir.mkdir()
     (gravity_dir / "grgm1200a_deg10.gfc").write_text("synthetic\n")
-    monkeypatch.setattr(config, "OREKIT_DATA", str(archive))
-    monkeypatch.setattr(config, "GRAVITY_DATA_DIR", str(gravity_dir))
+    monkeypatch.setattr(config.settings.orekit, "data_file", str(archive))
+    monkeypatch.setattr(config.settings.gravity, "data_dir", str(gravity_dir))
     w = install_fake_orekit(monkeypatch)
     import orekit_setup
     orekit_setup.init_orekit()
@@ -41,9 +41,9 @@ def test_uses_dormand_prince_with_config_tolerances(world, monkeypatch):
     # F4: adaptive integrator, no fixed step Runge-Kutta
     from propagator import satellite
     from org.orekit.orbits import OrbitType
-    monkeypatch.setattr(config, "POSITION_TOLERANCE", 5.0)
-    monkeypatch.setattr(config, "MIN_STEP", 0.01)
-    monkeypatch.setattr(config, "MAX_STEP", 300.0)
+    monkeypatch.setattr(config.settings.integrator, "position_tolerance", 5.0)
+    monkeypatch.setattr(config.settings.integrator, "min_step", 0.01)
+    monkeypatch.setattr(config.settings.integrator, "max_step", 300.0)
 
     Moon = _moon()
     orbit = _orbit(Moon)
@@ -75,7 +75,7 @@ def test_step_size_is_not_an_argument(world):
     Moon = _moon()
     sat = satellite(_orbit(Moon), Moon, 250.0, object())
     integrator = world.instances("DormandPrince853Integrator")[0]
-    assert integrator.maxStep == config.MAX_STEP
+    assert integrator.maxStep == config.settings.integrator.max_step
     assert sat.integrator is integrator
 
 
@@ -119,8 +119,8 @@ def test_force_models(world):
     assert type(flux).__name__ == "ConicallyShadowedLightFluxModel"
     assert flux.occultedBody is CelestialBodyFactory.getSun()
     assert flux.occultingBodyRadius == Moon.eqRadius
-    assert srp.spacecraft.crossSection == config.SRP_AREA
-    assert srp.spacecraft.cr == config.SRP_CR
+    assert srp.spacecraft.crossSection == config.settings.satellite.srp_area
+    assert srp.spacecraft.cr == config.settings.satellite.srp_cr
 
 
 def test_attitude_is_aligned_with_the_orbit_frame(world):
@@ -196,7 +196,7 @@ def test_default_provider_is_cached_lunar_field(world):
     assert all(s.propagator.force_models[0].provider is provider
                for s in sats)
     reader = provider.readers[0]
-    assert reader.supportedNames == config.GRAVITY_FILE_PATTERN
+    assert reader.supportedNames == config.settings.gravity.file_pattern
 
 
 def test_propagate_through_fake(world):

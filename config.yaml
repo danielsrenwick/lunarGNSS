@@ -1,0 +1,186 @@
+# Settings of the lunar GNSS constellation optimiser.
+#
+# config.py reads this file when Python first imports "config", and checks
+# every value with pydantic: an unknown key, a wrong type or a value out of
+# range stops the program with an error that names the setting.
+#
+# To use another file, give its path in the environment variable
+# LUNARGNSS_CONFIG, or use "python main.py --config FILE" (also for
+# dataPrep.py). The worker processes then read the same file.
+#
+# A relative path in this file is relative to the folder of this file.
+# Units: seconds, metres, kilograms and degrees, unless a key says otherwise.
+
+# ---------------------------------------------------------------------------
+# Simulation of each design
+# ---------------------------------------------------------------------------
+simulation:
+  # time between DOP samples (the integrator chooses its own steps)
+  step_size: 900.0
+  # duration of each simulation (14 days)
+  duration: 1209600.0
+  # start date of each simulation (UTC)
+  initial_date: 2021-01-01T23:30:00Z
+  # number of sample times in each propagation chunk: all the satellites
+  # are propagated through one chunk before the next chunk starts, so that
+  # a crash stops the design early (see analysis.propagateConstellation).
+  # 96 samples of 900 s are one day. The integrator restarts once per chunk
+  propagation_chunk_samples: 96
+  # number of points used to sample the lunar surface
+  points: 500
+  # minimum elevation for a satellite to count as visible
+  min_elevation_deg: 10.0
+  # altitude of the surface sample points
+  station_altitude: 0.0
+
+moon:
+  # flattening of the lunar ellipsoid
+  flattening: 0.0012
+
+# station-keeping delta v: the start and end mean elements are averaged over
+# one orbital period, but each averaging window is at most this fraction of
+# the run. 0.5 is the largest value at which the two windows cannot overlap
+delta_v:
+  window_max_fraction: 0.5
+
+# ---------------------------------------------------------------------------
+# Satellite: assumes a satellite similar to Starlink, 2.8 x 1.4 m
+# ---------------------------------------------------------------------------
+satellite:
+  mass: 250.0        # kg
+  srp_area: 3.92     # m^2, cross-section for solar radiation pressure
+  srp_cr: 1.8        # radiation pressure coefficient
+
+# ---------------------------------------------------------------------------
+# Integrator (adaptive Dormand-Prince 8(5,3))
+# ---------------------------------------------------------------------------
+integrator:
+  # position tolerance used to derive the integrator tolerances
+  position_tolerance: 1.0
+  min_step: 1.0e-3
+  # a larger maximum step lost up to 91 km on an eccentric orbit
+  max_step: 900.0
+
+# ---------------------------------------------------------------------------
+# Event detectors
+# ---------------------------------------------------------------------------
+events:
+  # eclipse detection of the solar radiation pressure model: the longest
+  # time between two checks for an eclipse boundary, and the time accuracy
+  # of each boundary. The Orekit defaults (60 s and 1e-7 s) used half of the
+  # propagation time. With 900 s (the maximum integrator step), the
+  # boundaries are checked at every step; only an eclipse shorter than one
+  # step can be missed, and the integrator error control still sees it. The
+  # objectives changed by less than 1e-7
+  eclipse_max_check: 900.0
+  eclipse_threshold: 1.0e-3
+  # maximum number of iterations to find an eclipse boundary (Orekit default)
+  eclipse_max_iterations: 100
+  # crash detector (orekit_setup.make_crash_detector): the shortest time
+  # between two checks, and the time accuracy of the crash date
+  crash_min_check: 1.0
+  crash_threshold: 1.0e-3
+
+# ---------------------------------------------------------------------------
+# Lunar gravity field and Orekit data
+# ---------------------------------------------------------------------------
+gravity:
+  degree: 10
+  order: 10
+  # folder that holds the lunar gravity field file (ICGEM format)
+  data_dir: data
+  # regular expression for the lunar gravity field file name
+  file_pattern: '^grgm1200a_deg10\.gfc$'
+
+orekit:
+  # Orekit data archive (Earth orientation, ephemerides, time scales)
+  data_file: orekit-data.zip
+  # maximum Java heap of each worker process (-Xmx); null for no limit
+  jvm_max_heap: 2048m
+
+# ---------------------------------------------------------------------------
+# Penalties and constraints
+# ---------------------------------------------------------------------------
+constraints:
+  # value used for a DOP sample with fewer than four visible satellites, and
+  # for every objective of a design whose simulation fails
+  penalty: 1.0e6
+  # a design with more satellites is not simulated (see main.py)
+  max_satellites: 60
+  max_gdop: 10.0
+  max_hdop: 10.0
+  max_dv: 1.0        # km/s
+
+# ---------------------------------------------------------------------------
+# Optimiser (CTAEA, pymoo 0.6)
+# ---------------------------------------------------------------------------
+optimiser:
+  # number of designs in each generation, and number of reference directions
+  population_size: 200
+  # pymoo 0.6 always calculates the energy directions with the random seed
+  # 1, whatever seed is given here
+  reference_directions:
+    method: energy
+    seed: 1
+  # range of each design variable [lower, upper]
+  bounds:
+    a: [5000.0, 50000.0]    # semi-major axis, km
+    e: [0.0, 0.5]           # eccentricity
+    i: [0.0, 90.0]          # inclination, deg
+    aop: [0.0, 360.0]       # argument of periapsis, deg
+    s: [3, 10]              # satellites per plane (whole number)
+    p: [3, 10]              # planes (whole number)
+    f: [0.0, 1.0]           # Walker phasing as a fraction (constellation.py)
+  # the float operators see s and p in bounds that are this much wider at
+  # each end, as pymoo 0.4 did, so that after rounding every whole number
+  # in the range is equally likely
+  integer_margin: 0.5
+  # SBX crossover. n_offsprings = 2 is the SBX default that the original
+  # runs used (the default crossover of CTAEA has 1)
+  crossover:
+    prob: 0.9
+    eta: 5.0
+    n_offsprings: 2
+  # polynomial mutation. prob = 1.0 mutates every offspring, as pymoo 0.4
+  # did (the pymoo 0.6 default is 0.9)
+  mutation:
+    prob: 1.0
+    eta: 10.0
+  # stop when the objective space changed by at most tol in each of the
+  # last "period" checks; a check is made each (n_skip + 1)th generation.
+  # 1e-3 makes the run continue more or less without end
+  termination:
+    tol: 1.0e-3
+    n_skip: 4
+    period: 30
+  # folder for the saved optimiser state of each generation
+  generations_dir: generations
+
+# ---------------------------------------------------------------------------
+# Worker processes
+# ---------------------------------------------------------------------------
+parallel:
+  # number of worker processes; each worker runs its own JVM. Use the number
+  # of physical CPU cores: on an 8 core, 16 thread CPU, 8, 16 and 24 workers
+  # simulated the same number of designs per minute
+  cpus: 8
+  # number of designs each worker simulates before it is replaced; null
+  # reuses the workers for the whole run (the JVM heap limit bounds memory)
+  max_tasks_per_child: null
+
+# ---------------------------------------------------------------------------
+# Post-processing (dataPrep.py)
+# ---------------------------------------------------------------------------
+results:
+  # ignore the first generations, as the population is still mostly random
+  first_generation: 6
+  # filter on delta v, deliberately tighter than the optimiser constraint
+  max_dv: 0.1        # km/s
+  # weights for the relative impact of each objective (GDoP, HDoP, dV, T);
+  # delta v is assumed to be the least important
+  weights: [0.3, 0.3, 0.1, 0.3]
+  # penalty factor of the PBI decomposition for the distance away from the
+  # weight vector
+  theta: 0.5
+  # default output file
+  output: results/results.csv

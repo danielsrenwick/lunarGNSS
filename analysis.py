@@ -19,7 +19,7 @@ from math import radians
 
 import numpy as np
 
-import config as settings
+from config import settings
 import orekit_setup
 import dop
 import dv
@@ -44,7 +44,7 @@ PropagationResult = namedtuple(
 # the result given to the optimiser for a design whose simulation fails.
 # Every objective gets the penalty, so the optimiser discards the design
 def penalty_result():
-    return [float(settings.PENALTY)] * 4
+    return [float(settings.constraints.penalty)] * 4
 
 
 # converts an Orekit Vector3D into a tuple of three floats
@@ -68,7 +68,7 @@ def bodyRotations(inertialFrame, bodyFrame, dates):
 
 # propagates every satellite to every sample date and stores its state.
 # The run is divided into chunks of chunkSamples sample dates (one day by
-# default, config.PROPAGATION_CHUNK_SAMPLES). In each chunk, every satellite
+# default, settings.simulation.propagation_chunk_samples). In each chunk, every satellite
 # is propagated once to the last date of the chunk, and its states at the
 # sample dates are interpolated from the ephemeris of that propagation (the
 # dense output of the integrator). The integrator therefore does not stop
@@ -88,7 +88,7 @@ def bodyRotations(inertialFrame, bodyFrame, dates):
 def propagateConstellation(satellites, dates, inertialFrame, bodyFrame,
                            minRadius, chunkSamples=None):
     if chunkSamples is None:
-        chunkSamples = settings.PROPAGATION_CHUNK_SAMPLES
+        chunkSamples = settings.simulation.propagation_chunk_samples
     chunkSamples = max(1, int(chunkSamples))
     nDates = len(dates)
     nSats = len(satellites)
@@ -145,10 +145,10 @@ def dopStatistics(bodyPos, Moon, minElevation):
                                    minElevation)
 
     # a point that sees fewer than four satellites has a DOP of NaN. Each
-    # NaN is replaced by the penalty (config.PENALTY) before the 3 sigma
+    # NaN is replaced by the penalty (settings.constraints.penalty) before the 3 sigma
     # value is taken, so the optimiser can identify and remove such designs
-    threeSigGDoP = dop.dop_statistic(GDoP, settings.PENALTY)
-    threeSigHDoP = dop.dop_statistic(HDoP, settings.PENALTY)
+    threeSigGDoP = dop.dop_statistic(GDoP, settings.constraints.penalty)
+    threeSigHDoP = dop.dop_statistic(HDoP, settings.constraints.penalty)
     return threeSigGDoP, threeSigHDoP
 
 
@@ -160,7 +160,7 @@ def dopStatistics(bodyPos, Moon, minElevation):
 # at the end of the run (mean elements), because the osculating elements at
 # a single instant also contain the short-period oscillation within each
 # orbit. Each window is one orbital period long, but not longer than
-# config.DV_WINDOW_MAX_FRACTION of the run, so the two windows never
+# settings.delta_v.window_max_fraction of the run, so the two windows never
 # overlap (see dv.window_length).
 # The two window means belong to the window centres, which are only about
 # (run - window) apart. The drift between them is therefore extended
@@ -179,7 +179,7 @@ def stationKeepingDv(times, inertialPos, inertialVel, periods, mu):
         a, e, i, hUnit = dv.osculating_elements(inertialPos[:, j],
                                                 inertialVel[:, j], mu)
         window = dv.window_length(times, periods[j],
-                                  settings.DV_WINDOW_MAX_FRACTION)
+                                  settings.delta_v.window_max_fraction)
         first, last = dv.averaging_windows(times, window)
         startMean = dv.mean_elements(a[first], e[first], i[first],
                                      hUnit[first])
@@ -206,17 +206,19 @@ def constellationAnalysis(config, stepSize, points):
 
     from org.orekit.time import AbsoluteDate, TimeScalesFactory
 
-    # sets the initial date for propagation (config.INITIAL_DATE, UTC)
-    year, month, day, hour, minute, second = settings.INITIAL_DATE
-    initialDate = AbsoluteDate(int(year), int(month), int(day), int(hour),
-                               int(minute), float(second),
+    # sets the initial date for propagation (simulation.initial_date of the
+    # settings file, a UTC datetime)
+    start = settings.simulation.initial_date
+    initialDate = AbsoluteDate(start.year, start.month, start.day, start.hour,
+                               start.minute,
+                               start.second + start.microsecond / 1.0e6,
                                TimeScalesFactory.getUTC())
 
     # creates the moon object. See moon.py
     Moon = moon()
     # defines the points on the Lunar surface at which the dilution of
     # precision is calculated
-    Moon.defineGroundstations(int(points), float(settings.STATION_ALTITUDE))
+    Moon.defineGroundstations(int(points), float(settings.simulation.station_altitude))
 
     constellations = constellation(config, Moon, initialDate)
 
@@ -226,14 +228,14 @@ def constellationAnalysis(config, stepSize, points):
 
     # creates a propagator for each satellite, set to its initial orbit
     satellites = [
-        satellite(orbit, Moon, settings.SATELLITE_MASS, gravityProvider)
+        satellite(orbit, Moon, settings.satellite.mass, gravityProvider)
         for orbit in constellations.initialOrbit
     ]
 
     # the sample times (seconds from the start) at which the DOP is
     # calculated and the states are stored; the integrator chooses its own
     # steps between them
-    times = np.arange(0.0, float(settings.DURATION), float(stepSize))
+    times = np.arange(0.0, float(settings.simulation.duration), float(stepSize))
     dates = [initialDate.shiftedBy(float(dt)) for dt in times]
 
     states = propagateConstellation(satellites, dates, Moon.inertialFrame,
@@ -243,7 +245,7 @@ def constellationAnalysis(config, stepSize, points):
 
     # dilution of precision with the elevation mask applied. See dop.py
     threeSigGDoP, threeSigHDoP = dopStatistics(
-        states.bodyPos, Moon, radians(settings.MIN_ELEVATION_DEG))
+        states.bodyPos, Moon, radians(settings.simulation.min_elevation_deg))
 
     # station-keeping delta v of each satellite. The averaging period is
     # the Keplerian period of the initial orbit of each satellite
@@ -257,7 +259,7 @@ def constellationAnalysis(config, stepSize, points):
                            periods, Moon.mu)
     # calc_dv() gives NaN for an orbit that is no longer a closed ellipse;
     # such a satellite gets the penalty
-    dvs = np.where(np.isnan(dvs), float(settings.PENALTY), dvs)
+    dvs = np.where(np.isnan(dvs), float(settings.constraints.penalty), dvs)
     meanDv = float(np.mean(dvs))
 
     return [

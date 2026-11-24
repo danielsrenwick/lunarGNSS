@@ -1,4 +1,4 @@
-import config
+from config import settings
 import surface
 
 
@@ -15,7 +15,7 @@ class moon:
         # using Orekit to use for the gravitational model
         body = CelestialBodyFactory.getMoon()
         self.eqRadius = Constants.MOON_EQUATORIAL_RADIUS
-        self.flattening = config.MOON_FLATTENING
+        self.flattening = settings.moon.flattening
 
         self.inertialFrame = body.getInertiallyOrientedFrame()
         self.bodyFrame = body.getBodyOrientedFrame()
@@ -35,7 +35,7 @@ class moon:
     # The old version built an Orekit DOPComputer for each point. Its
     # withMinElevation() returns a NEW computer, and the result was
     # discarded, so the 10 deg elevation mask was never applied. The DOP is
-    # now calculated in numpy (dop.py) with config.MIN_ELEVATION_DEG
+    # now calculated in numpy (dop.py) with settings.simulation.min_elevation_deg
     def defineGroundstations(self, points, alt):
         self.stationLat, self.stationLon = surface.fibonacci_points(points)
         self.stationPos, self.stationEnu = surface.station_geometry(

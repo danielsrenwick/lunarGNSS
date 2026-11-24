@@ -34,6 +34,9 @@ dependencies = [
     "pandas>=3.1",
     "tqdm>=4.70",
     "pymoo>=0.6.2,<0.7",
+    # config.py reads config.yaml (pyyaml) and validates it (pydantic 2)
+    "pydantic>=2.14,<3",
+    "pyyaml>=6.0",
 ]
 
 [dependency-groups]

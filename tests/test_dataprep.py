@@ -52,8 +52,8 @@ def frame(rows):
 
 def pbi(F_norm):
     """PBI value with the weights and theta of dataPrep.py."""
-    decomp = fake_pymoo.PBI(theta=dataPrep.THETA, eps=0.0)
-    return np.ravel(decomp.do(np.asarray(F_norm, dtype=float), dataPrep.WEIGHTS))
+    decomp = fake_pymoo.PBI(theta=config.settings.results.theta, eps=0.0)
+    return np.ravel(decomp.do(np.asarray(F_norm, dtype=float), np.asarray(config.settings.results.weights)))
 
 
 def old_per_generation(generations):
@@ -187,15 +187,15 @@ def test_filters_keep_designs_within_limits_only():
     ok = [3.0, 1.5, 0.02, 24.0]
     rows = {
         1.0: ok,                                         # kept
-        2.0: [config.MAX_GDOP, config.MAX_HDOP,          # kept: limits included
-              config.MAX_DV_REPORT, config.MAX_SATELLITES],
+        2.0: [config.settings.constraints.max_gdop, config.settings.constraints.max_hdop,          # kept: limits included
+              config.settings.results.max_dv, config.settings.constraints.max_satellites],
         3.0: [0.0, 0.0, 0.0, 0.0],                       # kept: lower limits
-        4.0: [config.MAX_GDOP + 0.1, 1.5, 0.02, 24.0],   # GDoP too high
-        5.0: [3.0, config.MAX_HDOP + 0.1, 0.02, 24.0],   # HDoP too high
+        4.0: [config.settings.constraints.max_gdop + 0.1, 1.5, 0.02, 24.0],   # GDoP too high
+        5.0: [3.0, config.settings.constraints.max_hdop + 0.1, 0.02, 24.0],   # HDoP too high
         6.0: [3.0, 1.5, 0.5, 24.0],                      # dV above report limit
-        7.0: [3.0, 1.5, 0.02, config.MAX_SATELLITES + 1],  # too many satellites
+        7.0: [3.0, 1.5, 0.02, config.settings.constraints.max_satellites + 1],  # too many satellites
         8.0: [-1.0, 1.5, 0.02, 24.0],                    # negative GDoP
-        9.0: [config.PENALTY] * 3 + [24.0],              # failed simulation
+        9.0: [config.settings.constraints.penalty] * 3 + [24.0],              # failed simulation
         10.0: [np.nan, 1.5, 0.02, 24.0],                 # NaN
     }
     df = frame([design(f, x=[a, 0, 0, 0, 3, 3, 0]) for a, f in rows.items()])
@@ -205,8 +205,8 @@ def test_filters_keep_designs_within_limits_only():
 
 def test_dv_report_limit_is_tighter_than_optimiser_limit():
     # M3: the two limits come from config.py
-    assert config.MAX_DV_REPORT < config.MAX_DV_OPTIMISER
-    df = frame([design([3.0, 1.5, config.MAX_DV_OPTIMISER, 24.0])])
+    assert config.settings.results.max_dv < config.settings.constraints.max_dv
+    df = frame([design([3.0, 1.5, config.settings.constraints.max_dv, 24.0])])
     assert len(dataPrep.build_results(df)) == 0
 
 
@@ -308,6 +308,36 @@ def test_main_writes_csv(tmp_path):
     assert sorted(set(written['GDoP'].round(1))) == [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5]
 
 
+def test_main_reads_the_config_option(tmp_path, monkeypatch):
+    # a synthetic settings file with its own generations folder, first
+    # generation and output file (relative to the settings file)
+    import yaml
+    saved = {name: getattr(config.settings, name)
+             for name in config.Settings.model_fields}
+    monkeypatch.delenv(config.CONFIG_ENV, raising=False)
+    data = yaml.safe_load(open(config.DEFAULT_CONFIG_FILE, encoding="utf-8"))
+    for key in ("orekit", "gravity"):
+        data[key] = {k: (os.path.join(REPO_DIR, v) if k in ("data_file",
+                                                          "data_dir") else v)
+                     for k, v in data[key].items()}
+    data["optimiser"]["generations_dir"] = "gens"
+    data["results"]["first_generation"] = 5
+    data["results"]["output"] = "out/table.csv"
+    settings_file = tmp_path / "settings.yaml"
+    settings_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    (tmp_path / "gens").mkdir()
+    synthetic_generations(tmp_path / "gens", range(1, 10))
+    try:
+        results = dataPrep.main(["--config", str(settings_file)])
+        written = pd.read_csv(str(tmp_path / "out" / "table.csv"))
+        assert len(written) == len(results) > 0
+        # generations 5 to 9 only
+        assert sorted(set(written['GDoP'].round(1)))[0] == 5.0
+    finally:
+        for name, value in saved.items():
+            setattr(config.settings, name, value)
+
+
 def test_import_does_not_start_jvm_or_import_main():
     code = ("import sys, dataPrep; "
             "print(sorted(m for m in ('main', 'orekit', 'pymoo') if m in sys.modules))")
@@ -336,17 +366,17 @@ def test_pbi_decomposition_uses_pymoo_06_pbi(fake_pymoo_installed):
     assert isinstance(decomp, fake_pymoo_installed.PBI)
     assert (decomp.theta, decomp.eps) == (0.5, 0.0)
     # do() puts the ideal point, and so the utopian point, at the origin
-    decomp.do(np.array([[1.0, 2.0, 3.0, 4.0]]), dataPrep.WEIGHTS)
+    decomp.do(np.array([[1.0, 2.0, 3.0, 4.0]]), np.asarray(config.settings.results.weights))
     np.testing.assert_array_equal(decomp.utopian_point, np.zeros(4))
 
 
 def test_real_pbi_matches_fake_pbi(real_pymoo):
     from pymoo.decomposition.pbi import PBI
-    decomp = dataPrep.pbi_decomposition(dataPrep.THETA)
+    decomp = dataPrep.pbi_decomposition(config.settings.results.theta)
     assert isinstance(decomp, PBI)
     rng = np.random.default_rng(7)
     F = rng.uniform(0.0, 1.0, size=(50, 4))
-    real = np.ravel(decomp.do(F, dataPrep.WEIGHTS))
+    real = np.ravel(decomp.do(F, np.asarray(config.settings.results.weights)))
     np.testing.assert_allclose(real, pbi(F), rtol=1e-12, atol=1e-12)
     # the ideal point defaults to zeros, as in pymoo 0.4
     np.testing.assert_array_equal(decomp.ideal_point, np.zeros(4))

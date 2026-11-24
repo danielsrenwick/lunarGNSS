@@ -1,7 +1,10 @@
 # Runs the CTAEA optimisation of the lunar GNSS constellation with pymoo 0.6.
 #
 # Usage (from the repository folder):
-#   python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
+#   python main.py [--config FILE] [--resume FILE] [--generations-dir DIR]
+#                  [--cpus N]
+#
+# All the settings are in config.yaml (see config.py).
 #
 # Each design is simulated by analysis.constellationAnalysis() in a pool of
 # worker processes. Each worker starts its own JVM ONCE, in the pool
@@ -29,7 +32,8 @@ from multiprocessing import get_context
 
 import numpy as np
 
-import config as settings
+import config
+from config import settings
 import analysis
 import orekit_setup
 
@@ -53,29 +57,37 @@ _pool = None
 _closeRegistered = False
 
 
-# indices of the integer design variables s and p, and their allowed values
+# indices of the integer design variables s and p in each design vector
 INTEGER_VARIABLES = [4, 5]
-INTEGER_LOWER = np.array([3.0, 3.0])
-INTEGER_UPPER = np.array([10.0, 10.0])
-# the float operators see the integer variables in bounds that are 0.5
-# wider at each end, as pymoo 0.4 did, so that after rounding (see
-# IntegerRepair) every whole number from 3 to 10 is equally likely. With the
-# exact bounds [3, 10], the end values 3 and 10 would only get half the
-# chance of the other values
-INTEGER_MARGIN = 0.5
+
+
+# the allowed whole numbers of s and p: (lower, upper) arrays from
+# optimiser.bounds of the settings file
+def integer_bounds():
+    bounds = settings.optimiser.bounds
+    lower = np.array([bounds.s[0], bounds.p[0]], dtype=float)
+    upper = np.array([bounds.s[1], bounds.p[1]], dtype=float)
+    return lower, upper
 
 
 # define a class to handle the optimisation within Pymoo
 class iterationProblem(Problem):
     def __init__(self):
         # defines the bounds for each of the variables under consideration
-        # a (km), e, i (deg), aop (deg), s, p, f_fraction
-        lowerBounds = np.array([5000.0, 0.0, 0.0, 0.0, 3, 3, 0])
-        upperBounds = np.array([50000.0, 0.5, 90.0, 360.0, 10, 10, 1])
-        # the integer variables get the wider bounds (see INTEGER_MARGIN);
-        # IntegerRepair brings each value back to a whole number in [3, 10]
-        lowerBounds[INTEGER_VARIABLES] = INTEGER_LOWER - INTEGER_MARGIN
-        upperBounds[INTEGER_VARIABLES] = INTEGER_UPPER + INTEGER_MARGIN
+        # a (km), e, i (deg), aop (deg), s, p, f_fraction, from
+        # optimiser.bounds of the settings file
+        bounds = settings.optimiser.bounds
+        lowerBounds = np.array(bounds.lower())
+        upperBounds = np.array(bounds.upper())
+        # the float operators see the integer variables in bounds that are
+        # optimiser.integer_margin (0.5) wider at each end, as pymoo 0.4
+        # did, so that after rounding (see IntegerRepair) every whole number
+        # in the range is equally likely. With the exact bounds, the end
+        # values would only get half the chance of the other values
+        margin = settings.optimiser.integer_margin
+        integerLower, integerUpper = integer_bounds()
+        lowerBounds[INTEGER_VARIABLES] = integerLower - margin
+        upperBounds[INTEGER_VARIABLES] = integerUpper + margin
 
         super().__init__(
             n_var=7,  # a, e, i, aop, s, p, f
@@ -89,13 +101,13 @@ class iterationProblem(Problem):
         # s and p are rounded as in constellation.py
         nSats = np.round(x[:, 4]) * np.round(x[:, 5])
 
-        # a design with more than config.MAX_SATELLITES satellites violates
+        # a design with more than settings.constraints.max_satellites satellites violates
         # constraint g1 whatever its simulation gives, so it is not
         # simulated. These designs took a quarter of the time of a
         # generation, and they are the slowest designs to simulate. Each
         # gets the penalty for GDoP, HDoP and delta v, and its true number
         # of satellites (see skipped_result)
-        simulate = nSats <= settings.MAX_SATELLITES
+        simulate = nSats <= settings.constraints.max_satellites
         results = np.array([skipped_result(t) for t in nSats],
                            dtype=float).reshape(-1, 4)
         if np.any(simulate):
@@ -109,12 +121,12 @@ class iterationProblem(Problem):
         deltav = results[:, 2]  # delta v (km/s)
         t = results[:, 3]  # number of satellites in the constellation
         # define constraints for the results of each variable (all limits
-        # are in config.py). A design with a positive value violates the
+        # are in config.yaml). A design with a positive value violates the
         # constraint and is discarded by CTAEA
-        g1 = nSats - settings.MAX_SATELLITES  # t <= MAX_SATELLITES
-        g2 = gdop - settings.MAX_GDOP  # gdop <= MAX_GDOP
-        g3 = hdop - settings.MAX_HDOP  # hdop <= MAX_HDOP
-        g4 = deltav - settings.MAX_DV_OPTIMISER  # dv <= MAX_DV_OPTIMISER
+        g1 = nSats - settings.constraints.max_satellites  # t <= MAX_SATELLITES
+        g2 = gdop - settings.constraints.max_gdop  # gdop <= MAX_GDOP
+        g3 = hdop - settings.constraints.max_hdop  # hdop <= MAX_HDOP
+        g4 = deltav - settings.constraints.max_dv  # dv <= MAX_DV_OPTIMISER
         # the simulation of a skipped design did not calculate its GDoP,
         # HDoP and delta v, so those constraints are 0 (not violated) and
         # only g1 counts. Its constraint violation is then the number of
@@ -129,20 +141,20 @@ class iterationProblem(Problem):
 
 
 # the result of a design that is not simulated because it has more than
-# config.MAX_SATELLITES satellites: the penalty for GDoP, HDoP and delta v,
+# settings.constraints.max_satellites satellites: the penalty for GDoP, HDoP and delta v,
 # and its true number of satellites t
 def skipped_result(t):
-    return [float(settings.PENALTY)] * 3 + [float(t)]
+    return [float(settings.constraints.penalty)] * 3 + [float(t)]
 
 
 # setup up and runs the simulation for the given constellation configuration
 # The time between DOP samples and the number of surface points are set in
-# config.py (STEP_SIZE and POINTS)
+# config.yaml (simulation.step_size and simulation.points)
 def analyses(config):
     try:
         # performs the simulation for the given constellation design
-        return analysis.constellationAnalysis(config, settings.STEP_SIZE,
-                                              settings.POINTS)
+        return analysis.constellationAnalysis(config, settings.simulation.step_size,
+                                              settings.simulation.points)
     except Exception:
         # an unexpected error in one design must not stop a run of many
         # days: the error is printed and the design gets the penalty
@@ -162,14 +174,14 @@ def _pool_context():
 
 
 # returns the pool of worker processes, and creates it on the first call
-# cpus is the number of worker processes (default config.CPUS)
+# cpus is the number of worker processes (default settings.parallel.cpus)
 # BE CAREFUL WITH RAM USAGE!!! Each worker runs its own JVM, whose heap is
-# limited by config.JVM_MAX_HEAP
+# limited by settings.orekit.jvm_max_heap
 def get_pool(cpus=None):
     global _pool, _closeRegistered
     if _pool is None:
         if cpus is None:
-            cpus = settings.CPUS
+            cpus = settings.parallel.cpus
         # a worker whose initializer fails is replaced by a new worker that
         # fails again, without end. So the data files are checked here,
         # in this process, before any worker starts
@@ -177,7 +189,7 @@ def get_pool(cpus=None):
         _pool = _pool_context().Pool(
             int(cpus),
             initializer=orekit_setup.init_orekit,
-            maxtasksperchild=settings.MAX_TASKS_PER_CHILD)
+            maxtasksperchild=settings.parallel.max_tasks_per_child)
         if not _closeRegistered:
             atexit.register(close_pool)
             _closeRegistered = True
@@ -244,8 +256,8 @@ class IntegerRepair(Repair):
     def _do(self, problem, X, **kwargs):
         X = np.array(X, dtype=float)
         rounded = np.floor(X[:, INTEGER_VARIABLES] + 0.5)
-        X[:, INTEGER_VARIABLES] = np.clip(rounded, INTEGER_LOWER,
-                                          INTEGER_UPPER)
+        lower, upper = integer_bounds()
+        X[:, INTEGER_VARIABLES] = np.clip(rounded, lower, upper)
         return X
 
 
@@ -265,8 +277,8 @@ def compare_parents(pop, P, **kwargs):
 # pymoo 0.4 are:
 #   - the integer variables s and p use the float operators followed by
 #     IntegerRepair. As in pymoo 0.4, the float operators see their bounds
-#     0.5 wider at each end (INTEGER_MARGIN), so every value from 3 to 10 is
-#     equally likely
+#     0.5 wider at each end (optimiser.integer_margin), so every value from
+#     3 to 10 is equally likely
 #   - the mutation probability of each variable is now 1/7 for all seven
 #     variables. pymoo 0.4 applied PM to each type of variable separately:
 #     1/5 for each of the five reals and 1/2 for each of the two integers
@@ -282,23 +294,27 @@ def build_algorithm():
     from pymoo.operators.sampling.rnd import FloatRandomSampling
     from pymoo.util.ref_dirs import get_reference_directions
 
-    # defines the number of constellations to be generated for each
-    # iteration
-    iterationSize = 200
+    # all the values below come from the optimiser section of the
+    # settings file
+    opt = settings.optimiser
     # defines the directions within the objective space through which
-    # the CTAEA algorithm will search. pymoo 0.6 always calculates the
-    # energy directions with the random seed 1 (ReferenceDirectionFactory.do
-    # in pymoo/util/reference_direction.py), and the seed given here is
+    # the CTAEA algorithm will search, one for each design of a
+    # generation. pymoo 0.6 always calculates the energy directions with
+    # the random seed 1 (ReferenceDirectionFactory.do in
+    # pymoo/util/reference_direction.py), and the seed given here is
     # ignored, so the directions are the same in each run
-    ref_dirs = get_reference_directions("energy", 4, iterationSize, seed=1)
+    ref_dirs = get_reference_directions(opt.reference_directions.method, 4,
+                                        opt.population_size,
+                                        seed=opt.reference_directions.seed)
     # defines the random sampling used for the selection of configurations
     sampling = FloatRandomSampling()
     # defines the crossover model used. n_offsprings=2 is the SBX default
     # that the original runs used (the default crossover of CTAEA has 1)
-    crossover = SBX(prob=0.9, eta=5.0, n_offsprings=2)
+    crossover = SBX(prob=opt.crossover.prob, eta=opt.crossover.eta,
+                    n_offsprings=opt.crossover.n_offsprings)
     # defines the mutation model used. prob=1.0 mutates every offspring, as
     # pymoo 0.4 did (the pymoo 0.6 default is 0.9)
-    mutation = PM(prob=1.0, eta=10.0)
+    mutation = PM(prob=opt.mutation.prob, eta=opt.mutation.eta)
     # creates a object containing the CTAEA algorithm with the
     # given directions, sampling, crossover, and mutation defined
     # above
@@ -313,7 +329,9 @@ def build_algorithm():
 
 
 # sets the tolerance at which the algorithm will terminate
-# the current value of 1e-3 makes it continue more or less indefinitely
+# (optimiser.termination of the settings file: tol 1e-3, n_skip 4,
+# period 30). The tolerance of 1e-3 makes it continue more or less
+# indefinitely
 #
 # pymoo 0.4 used MultiObjectiveSpaceToleranceTermination(tol=1e-3,
 # n_last=30, nth_gen=5): in each generation it calculated the change of the
@@ -341,8 +359,10 @@ def build_algorithm():
 def build_termination():
     from pymoo.termination.ftol import MultiObjectiveSpaceTermination
     from pymoo.termination.robust import RobustTermination
+    term = settings.optimiser.termination
     return RobustTermination(
-        MultiObjectiveSpaceTermination(tol=1e-3, n_skip=4), period=30)
+        MultiObjectiveSpaceTermination(tol=term.tol, n_skip=term.n_skip),
+        period=term.period)
 
 
 # creates a fresh optimisation with the given variables, objectives, and
@@ -405,9 +425,26 @@ def _positive_int(text):
     return value
 
 
+# reads the command line. If it gives --config FILE, that settings file is
+# loaded first (config.load), so that the defaults of the other options
+# (generations folder, number of workers) come from that file, and the
+# worker processes read it too
 def parse_args(argv=None):
+    first = argparse.ArgumentParser(add_help=False)
+    first.add_argument("--config", metavar="FILE", default=None)
+    known, _ = first.parse_known_args(argv)
+    if known.config:
+        config.load(known.config)
+
     parser = argparse.ArgumentParser(
         description="Optimise a lunar GNSS Walker constellation with CTAEA.")
+    parser.add_argument(
+        "--config",
+        metavar="FILE",
+        default=None,
+        help="settings file (default: %s, or the file in the environment "
+        "variable %s)" % (os.path.basename(config.DEFAULT_CONFIG_FILE),
+                          config.CONFIG_ENV))
     parser.add_argument(
         "--resume",
         metavar="FILE",
@@ -417,14 +454,14 @@ def parse_args(argv=None):
     parser.add_argument(
         "--generations-dir",
         metavar="DIR",
-        default=settings.GENERATIONS_DIR,
+        default=settings.optimiser.generations_dir,
         help="folder for the saved generations (made if it does not "
         "exist; default: %(default)s)")
     parser.add_argument(
         "--cpus",
         metavar="N",
         type=_positive_int,
-        default=settings.CPUS,
+        default=settings.parallel.cpus,
         help="number of worker processes (default: %(default)s)")
     return parser.parse_args(argv)
 

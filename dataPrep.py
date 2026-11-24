@@ -1,13 +1,13 @@
 # after the end of the analysis, run this script to clean the raw data
 # and save the useful data to "results/results.csv"
 #
-#   python dataPrep.py [--generations-dir DIR] [--first N] [--last N]
+#   python dataPrep.py [--config FILE] [--generations-dir DIR] [--first N] [--last N]
 #                      [--output FILE]
 #
 # The script works in three steps:
 #   1. load_generations() reads the saved optimiser state of each generation
 #      and puts every constellation design into one table
-#   2. build_results() keeps only the designs within the limits in config.py,
+#   2. build_results() keeps only the designs within the limits in config.yaml,
 #      removes duplicates, normalises the objectives ONCE over all the kept
 #      designs, and then calculates the decomposition value of each design
 #   3. main() writes the table to a csv file
@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 import config
+from config import settings
 
 try:
     from tqdm import tqdm
@@ -44,23 +45,13 @@ except ImportError:  # tqdm only draws a progress bar, so it is optional
 X_COLUMNS = ['a', 'e', 'i', 'aop', 's', 'p', 'f']
 F_COLUMNS = ['GDoP', 'HDoP', 'dV', 'T']
 
-# Sets the weights for the relative impact of each objective
-# (GDoP, HDoP, dV, T). This is largely up to intuition, and I have assumed
-# that the delta v cost is the least important in deciding the
-# constellation performance
-WEIGHTS = np.array([0.3, 0.3, 0.1, 0.3])
-# penalty factor of the PBI decomposition for the distance away from the
-# weight vector
-THETA = 0.5
-
-# ignore the first five generations, as the population is still mostly
-# random at that point
-FIRST_GENERATION = 6
+# The weights of the objectives, the penalty factor (theta) of the PBI
+# decomposition, the first generation to load, the delta v limit and the
+# default output file are in the results section of the settings file
+# (config.yaml)
 
 # name of each saved generation file, as written by main.py
 GENERATION_FILE = re.compile(r"^evolution_(\d+)\.npy$")
-
-DEFAULT_OUTPUT = os.path.join(config.REPO_DIR, "results", "results.csv")
 
 
 def find_generation_files(generations_dir):
@@ -116,14 +107,18 @@ def load_run(path):
     return run
 
 
-def load_generations(generations_dir, first=FIRST_GENERATION, last=None):
+def load_generations(generations_dir, first=None, last=None):
     """Loads generations first to last (both included) into one DataFrame.
+
+    first defaults to results.first_generation of the settings file.
 
     Each row is one constellation design: the design variables (X_COLUMNS)
     followed by the objectives (F_COLUMNS). If last is None, every saved
     generation from first onwards is loaded. Generation numbers that have no
     file are skipped.
     """
+    if first is None:
+        first = settings.results.first_generation
     files = find_generation_files(generations_dir)
     if last is None:
         last = max(files) if files else first
@@ -175,17 +170,17 @@ def pbi_decomposition(theta):
 
 
 def filter_designs(df):
-    """Keeps only the designs within the limits set in config.py.
+    """Keeps only the designs within the limits of the settings file.
 
     The limits include both ends. Designs whose simulation failed (penalty
-    values or NaN) are removed here. The dV limit (config.MAX_DV_REPORT) is
+    values or NaN) are removed here. The dV limit (settings.results.max_dv) is
     deliberately tighter than the optimiser constraint
-    (config.MAX_DV_OPTIMISER).
+    (settings.constraints.max_dv).
     """
-    keep = (df['GDoP'].between(0, config.MAX_GDOP)
-            & df['HDoP'].between(0, config.MAX_HDOP)
-            & df['dV'].between(0, config.MAX_DV_REPORT)
-            & df['T'].between(0, config.MAX_SATELLITES))
+    keep = (df['GDoP'].between(0, settings.constraints.max_gdop)
+            & df['HDoP'].between(0, settings.constraints.max_hdop)
+            & df['dV'].between(0, settings.results.max_dv)
+            & df['T'].between(0, settings.constraints.max_satellites))
     return df[keep]
 
 
@@ -202,8 +197,11 @@ def normalise(F):
     return F / scale
 
 
-def build_results(df, weights=WEIGHTS, theta=THETA):
+def build_results(df, weights=None, theta=None):
     """Filters the designs, removes duplicates and adds the 'Decomp' column.
+
+    weights and theta default to results.weights and results.theta of the
+    settings file.
 
     The objectives are normalised ONCE over all the designs that are kept,
     from every generation together. Before, each generation was normalised
@@ -214,6 +212,10 @@ def build_results(df, weights=WEIGHTS, theta=THETA):
     not guaranteed to follow Pareto dominance, because it also penalises
     the distance away from the weight vector.
     """
+    if weights is None:
+        weights = settings.results.weights
+    if theta is None:
+        theta = settings.results.theta
     # keeps only the constellation designs within the desired ranges
     results = filter_designs(df)
     # removes any duplicates from the data (the same design is often kept
@@ -234,19 +236,32 @@ def build_results(df, weights=WEIGHTS, theta=THETA):
 
 
 def main(argv=None):
+    # --config FILE is read first, so that the defaults of the other options
+    # come from that settings file
+    first = argparse.ArgumentParser(add_help=False)
+    first.add_argument("--config", metavar="FILE", default=None)
+    known, _ = first.parse_known_args(argv)
+    if known.config:
+        config.load(known.config)
+
     parser = argparse.ArgumentParser(
         description="Collects the saved generations into one results table.")
     parser.add_argument(
-        "--generations-dir", default=config.GENERATIONS_DIR,
+        "--config", metavar="FILE", default=None,
+        help="settings file (default: %s, or the file in the environment "
+        "variable %s)" % (os.path.basename(config.DEFAULT_CONFIG_FILE),
+                          config.CONFIG_ENV))
+    parser.add_argument(
+        "--generations-dir", default=settings.optimiser.generations_dir,
         help="folder with the evolution_N.npy files (default: %(default)s)")
     parser.add_argument(
-        "--first", type=int, default=FIRST_GENERATION,
+        "--first", type=int, default=settings.results.first_generation,
         help="first generation to load (default: %(default)s)")
     parser.add_argument(
         "--last", type=int, default=None,
         help="last generation to load (default: the last saved generation)")
     parser.add_argument(
-        "--output", default=DEFAULT_OUTPUT,
+        "--output", default=settings.results.output,
         help="csv file to write (default: %(default)s)")
     args = parser.parse_args(argv)
 

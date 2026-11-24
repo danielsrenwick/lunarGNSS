@@ -3,8 +3,9 @@ Lunar GNSS constellation optimiser
 
 Optimises Walker constellations around the Moon for navigation (GDOP, HDOP,
 station-keeping delta v and number of satellites) with Orekit and pymoo.
-All shared settings (step size, elevation mask, limits, number of CPUs, ...)
-are in config.py.
+All settings (simulation, satellite, integrator, constraints, ranges of the
+design variables, optimiser, worker pool, post-processing) are in
+config.yaml. See "Settings" below.
 
 WARNING: old results
 --------------------
@@ -51,25 +52,27 @@ For the notebook results/resultsPlotting.ipynb (optional):
 Run the optimisation
 --------------------
 From the repository folder:
-	$ uv run python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
+	$ uv run python main.py [--config FILE] [--resume FILE] [--generations-dir DIR] [--cpus N]
 
+	--config FILE          settings file (default: config.yaml)
 	--resume FILE          continue from a saved generation file
 	                       (for example generations/evolution_120.npy)
 	--generations-dir DIR  folder for the saved generations
-	                       (default: generations/, made if it does not exist)
-	--cpus N               number of worker processes (default: config.CPUS)
+	                       (default: optimiser.generations_dir, made if it
+	                       does not exist)
+	--cpus N               number of worker processes (default: parallel.cpus)
 
 Each worker runs its own JVM; the heap of each JVM is limited by
-config.JVM_MAX_HEAP. One file evolution_N.npy is saved per generation. Stop
+orekit.jvm_max_heap. One file evolution_N.npy is saved per generation. Stop
 the run with Ctrl+C at any time and continue later with --resume.
 
-Set config.CPUS (or --cpus) to the number of physical CPU cores. Hardware
+Set parallel.cpus (or --cpus) to the number of physical CPU cores. Hardware
 threads beyond that give no gain: on an 8 core, 16 thread CPU, 8, 16 and 24
 workers simulated the same number of designs per minute.
 
 What each design costs
 ----------------------
-- A design with more than config.MAX_SATELLITES satellites is not
+- A design with more than constraints.max_satellites satellites is not
   simulated: it violates that constraint whatever the simulation gives. It
   gets the penalty for GDOP, HDOP and delta v and its true number of
   satellites; only its constraint g1 is violated (see main.py).
@@ -86,26 +89,42 @@ What each design costs
 - Two Orekit settings made the propagation 3.7 times faster with the same
   results: the attitude is aligned with the orbit frame (the default
   attitude needed a Moon to Earth frame transform for every state), and
-  the eclipse boundaries are checked every config.ECLIPSE_MAX_CHECK
-  seconds to config.ECLIPSE_THRESHOLD (the Orekit defaults, 60 s and
+  the eclipse boundaries are checked every events.eclipse_max_check
+  seconds to events.eclipse_threshold (the Orekit defaults, 60 s and
   1e-7 s, used half of the time).
 - The DOP uses matrix products over all the surface points (dop.py).
 
+Settings
+--------
+config.yaml holds every setting, with a comment for each. config.py reads
+it when Python first imports "config" and checks each value with pydantic:
+an unknown key, a missing key, a wrong type or a value out of range stops
+the program with an error that names the setting. A relative path in the
+file is relative to the folder of the file.
+
+To use another settings file, copy config.yaml, change it, and give it with
+--config FILE (main.py and dataPrep.py), or set the environment variable
+LUNARGNSS_CONFIG to its path. The worker processes read the same file.
+The settings are not saved in the generation files, so resume a run with
+the settings file that started it.
+
 Prepare the results
 -------------------
-	$ uv run python dataPrep.py [--generations-dir DIR] [--first N] [--last N] [--output FILE]
+	$ uv run python dataPrep.py [--config FILE] [--generations-dir DIR] [--first N] [--last N] [--output FILE]
 
-This loads generations N = 6 (default) up to the last saved one, keeps the
-designs within the limits in config.py (MAX_GDOP, MAX_HDOP, MAX_DV_REPORT,
-MAX_SATELLITES), removes duplicates, normalises the objectives once over all
-the kept designs and adds the PBI decomposition value "Decomp" (lower is
-better). The default output is results/results.csv.
+This loads generations N = results.first_generation (6) up to the last saved
+one, keeps the designs within the limits of the settings file
+(constraints.max_gdop, constraints.max_hdop, results.max_dv,
+constraints.max_satellites), removes duplicates, normalises the objectives
+once over all the kept designs and adds the PBI decomposition value
+"Decomp" with results.weights and results.theta (lower is better). The
+default output is results.output (results/results.csv).
 
 Station-keeping delta v
 -----------------------
 The delta v objective compares the mean orbital elements at the start and
 at the end of each run (dv.py). Each mean is an average over one orbital
-period, but over at most half the run (config.DV_WINDOW_MAX_FRACTION), so
+period, but over at most half the run (delta_v.window_max_fraction), so
 the two averaging windows never overlap. The drift between the two window
 centres is then extended linearly to the first and the last sample time.
 Thus every design is compared over the same time, whatever its period. For
