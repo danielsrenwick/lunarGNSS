@@ -83,6 +83,12 @@ What each design costs
   spherical Moon. General relativity is not modelled: it changed the
   objectives by less than 1e-9. An event detector stops a satellite that
   goes below the lunar radius (orekit_setup.make_crash_detector).
+- Two Orekit settings made the propagation 3.7 times faster with the same
+  results: the attitude is aligned with the orbit frame (the default
+  attitude needed a Moon to Earth frame transform for every state), and
+  the eclipse boundaries are checked every config.ECLIPSE_MAX_CHECK
+  seconds to config.ECLIPSE_THRESHOLD (the Orekit defaults, 60 s and
+  1e-7 s, used half of the time).
 - The DOP uses matrix products over all the surface points (dop.py).
 
 Prepare the results

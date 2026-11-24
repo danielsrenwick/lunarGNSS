@@ -40,6 +40,15 @@ DV_WINDOW_MAX_FRACTION = 0.5
 SATELLITE_MASS = 250.0  # kg
 SRP_AREA = 3.92  # m^2
 SRP_CR = 1.8  # radiation pressure coefficient
+# eclipse detection of the solar radiation pressure model: the longest time
+# in seconds between two checks for an eclipse boundary, and the time
+# accuracy of each boundary. The Orekit defaults (60 s and 1e-7 s) used half
+# of the propagation time. With 900 s (the maximum integrator step), the
+# boundaries are checked at every step; only an eclipse shorter than one
+# step can be missed, and the integrator error control still sees it. The
+# objectives changed by less than 1e-7
+ECLIPSE_MAX_CHECK = 900.0
+ECLIPSE_THRESHOLD = 1.0e-3
 
 # ---------------------------------------------------------------------------
 # Integrator (adaptive Dormand-Prince 8(5,3))

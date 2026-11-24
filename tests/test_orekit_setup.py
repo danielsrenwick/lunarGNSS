@@ -355,8 +355,38 @@ def test_make_srp_uses_conical_shadow_of_spherical_moon(setup, world):
     assert flux.occultingBodyRadius == moon.eqRadius
     assert srp.spacecraft.crossSection == 3.92
     assert srp.spacecraft.cr == 1.8
+    # the Orekit reference flux, given explicitly
+    assert flux.kRef == setup.SOLAR_FLUX_REFERENCE
+    # the eclipse boundaries are checked at the settings of config.py, not
+    # at the Orekit defaults (60 s and 1e-7 s)
+    detection = flux.getEventDetectionSettings()
+    assert detection.maxCheck == config.ECLIPSE_MAX_CHECK
+    assert detection.threshold == config.ECLIPSE_THRESHOLD
+    assert detection.maxIter == setup.ECLIPSE_MAX_ITERATIONS
     # the old ellipsoid model is no longer used
     assert world.instances("SolarRadiationPressure") == []
+
+
+def test_make_srp_follows_eclipse_settings(setup, world, monkeypatch):
+    from org.orekit.bodies import CelestialBodyFactory
+    monkeypatch.setattr(config, "ECLIPSE_MAX_CHECK", 120.0)
+    monkeypatch.setattr(config, "ECLIPSE_THRESHOLD", 1.0e-5)
+    srp = setup.make_srp(CelestialBodyFactory.getSun(), _Moon(), 3.92, 1.8)
+    detection = srp.lightFluxModel.getEventDetectionSettings()
+    assert detection.maxCheck == 120.0
+    assert detection.threshold == 1.0e-5
+
+
+def test_solar_flux_reference_is_the_orekit_default(setup):
+    # Orekit 13: 4.56e-6 N/m^2 at 149597870000 m (kRef = P_ref * D_ref^2)
+    assert setup.SOLAR_FLUX_REFERENCE == pytest.approx(
+        1.0205062355092827e+17, rel=1e-15)
+
+
+def test_eclipse_settings_in_config():
+    # checks at every integrator step at most, and a boundary to 1 ms
+    assert config.ECLIPSE_MAX_CHECK <= config.MAX_STEP
+    assert 0.0 < config.ECLIPSE_THRESHOLD <= 1.0e-3
 
 
 def test_make_crash_detector(setup, world):

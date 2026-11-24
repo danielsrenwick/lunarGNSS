@@ -219,6 +219,15 @@ def integrator_tolerances(dP, orbit, orbitType):
     return provider.getTolerances(orbit, orbitType)
 
 
+# solar radiation flux constant of Orekit (N/m^2 at the reference distance,
+# times the square of that distance). It is the Orekit default; it is given
+# here because the constructor that takes the eclipse detection settings
+# also needs it
+SOLAR_FLUX_PRESSURE = 4.56e-6  # N/m^2 at 1 AU
+SOLAR_FLUX_DISTANCE = 149597870000.0  # m
+SOLAR_FLUX_REFERENCE = SOLAR_FLUX_PRESSURE * SOLAR_FLUX_DISTANCE**2
+
+
 # builds the solar radiation pressure force model for a satellite with a
 # cross-section area (m^2) and radiation pressure coefficient cr. The Moon,
 # a sphere of its equatorial radius, can eclipse the Sun, and the Sun is a
@@ -229,18 +238,29 @@ def integrator_tolerances(dP, orbit, orbitType):
 # The old model, SolarRadiationPressure with the Moon ellipsoid, was the most
 # expensive force model. The spherical Moon gave the same objectives to
 # 1e-7 and is faster. RadiationPressureModel also gives eclipse detectors to
-# the integrator, so the steps stop at the shadow boundaries
+# the integrator, so the steps stop at the shadow boundaries. Their check
+# interval and accuracy are config.ECLIPSE_MAX_CHECK and
+# config.ECLIPSE_THRESHOLD
 def make_srp(sun, moon, area, cr):
     from org.orekit.forces.radiation import (
         RadiationPressureModel,
         ConicallyShadowedLightFluxModel,
         IsotropicRadiationSingleCoefficient, )
+    from org.orekit.propagation.events import EventDetectionSettings
     from org.orekit.utils import Constants
 
     spacecraft = IsotropicRadiationSingleCoefficient(float(area), float(cr))
-    flux = ConicallyShadowedLightFluxModel(float(Constants.SUN_RADIUS), sun,
-                                           float(moon.eqRadius))
+    detection = EventDetectionSettings(float(config.ECLIPSE_MAX_CHECK),
+                                       float(config.ECLIPSE_THRESHOLD),
+                                       ECLIPSE_MAX_ITERATIONS)
+    flux = ConicallyShadowedLightFluxModel(float(SOLAR_FLUX_REFERENCE),
+                                           float(Constants.SUN_RADIUS), sun,
+                                           float(moon.eqRadius), detection)
     return RadiationPressureModel(flux, spacecraft)
+
+
+# maximum number of iterations to find an eclipse boundary (Orekit default)
+ECLIPSE_MAX_ITERATIONS = 100
 
 
 # shortest time in seconds between two checks of the crash detector

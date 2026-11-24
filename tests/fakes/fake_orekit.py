@@ -116,7 +116,9 @@ Objects
                                          3x3 rotation from world.frame_transform_hook
                                          (identity by default)
     RadiationPressureModel(flux, spacecraft),
-    ConicallyShadowedLightFluxModel(occultedRadius, occultedBody, occultingRadius),
+    ConicallyShadowedLightFluxModel([kRef,] occultedRadius, occultedBody, occultingRadius
+                                    [, EventDetectionSettings(maxCheck, threshold, maxIter)]),
+    FrameAlignedProvider(frame), NumericalPropagator.setAttitudeProvider(provider),
     AltitudeDetector(altitude, bodyShape).withMaxCheck(interval).withThreshold(t)
                                          .withHandler(StopOnEvent())
     jpype.JImplements(interface), jpype.JOverride: mark a Python class as a Java
@@ -466,18 +468,42 @@ class SolarRadiationPressure(FakeJavaObject):
 
 
 class ConicallyShadowedLightFluxModel(FakeJavaObject):
-    """Orekit 13: (occultedBodyRadius, occultedBody, occultingBodyRadius)."""
+    """Orekit 13: (occultedBodyRadius, occultedBody, occultingBodyRadius) or
+    (kRef, occultedBodyRadius, occultedBody, occultingBodyRadius
+    [, eventDetectionSettings])."""
 
-    def __init__(self, occultedBodyRadius, occultedBody, occultingBodyRadius):
-        for value in (occultedBodyRadius, occultingBodyRadius):
+    def __init__(self, *args):
+        if len(args) == 3:
+            kRef = None
+            occultedBodyRadius, occultedBody, occultingBodyRadius = args
+            settings = None
+        elif len(args) in (4, 5):
+            kRef, occultedBodyRadius, occultedBody, occultingBodyRadius = \
+                args[:4]
+            settings = args[4] if len(args) == 5 else None
+            if settings is not None and not isinstance(
+                    settings, EventDetectionSettings):
+                raise TypeError("No matching overloads found for "
+                                "ConicallyShadowedLightFluxModel")
+        else:
+            raise TypeError("No matching overloads found for "
+                            "ConicallyShadowedLightFluxModel")
+        numbers = [occultedBodyRadius, occultingBodyRadius]
+        if kRef is not None:
+            numbers.append(kRef)
+        for value in numbers:
             if not isinstance(value, (int, float)):
                 raise TypeError("No matching overloads found for "
                                 "ConicallyShadowedLightFluxModel")
-        FakeJavaObject.__init__(self, occultedBodyRadius, occultedBody,
-                                occultingBodyRadius)
+        FakeJavaObject.__init__(self, *args)
+        self.kRef = None if kRef is None else float(kRef)
         self.occultedBodyRadius = float(occultedBodyRadius)
         self.occultedBody = occultedBody
         self.occultingBodyRadius = float(occultingBodyRadius)
+        self.eventDetectionSettings = settings
+
+    def getEventDetectionSettings(self):
+        return self.eventDetectionSettings
 
 
 class RadiationPressureModel(FakeJavaObject):
@@ -492,6 +518,31 @@ class RadiationPressureModel(FakeJavaObject):
 # ---------------------------------------------------------------------------
 class StopOnEvent(FakeJavaObject):
     pass
+
+
+class EventDetectionSettings(FakeJavaObject):
+    """Orekit 13: (maxCheck, threshold, maxIter)."""
+
+    def __init__(self, maxCheck, threshold, maxIter):
+        if not isinstance(maxIter, int):
+            raise TypeError("No matching overloads found for "
+                            "EventDetectionSettings")
+        FakeJavaObject.__init__(self, maxCheck, threshold, maxIter)
+        self.maxCheck = float(maxCheck)
+        self.threshold = float(threshold)
+        self.maxIter = maxIter
+
+    def getThreshold(self):
+        return self.threshold
+
+    def getMaxIterationCount(self):
+        return self.maxIter
+
+
+class FrameAlignedProvider(FakeJavaObject):
+    def __init__(self, frame):
+        FakeJavaObject.__init__(self, frame)
+        self.frame = frame
 
 
 class AltitudeDetector(FakeJavaObject):
@@ -928,6 +979,7 @@ class NumericalPropagator(FakeJavaObject):
         self.force_models = []
         self.event_detectors = []
         self.ephemeris_generators = []
+        self.attitude_provider = None
 
     @staticmethod
     def tolerances(dP, orbit, orbitType):
@@ -954,6 +1006,12 @@ class NumericalPropagator(FakeJavaObject):
 
     def getAllForceModels(self):
         return list(self.force_models)
+
+    def setAttitudeProvider(self, provider):
+        self.attitude_provider = provider
+
+    def getAttitudeProvider(self):
+        return self.attitude_provider
 
     def addEventDetector(self, detector):
         self.event_detectors.append(detector)
@@ -1250,7 +1308,11 @@ class FakeOrekitWorld(object):
                 ToleranceProvider=ToleranceProvider),
             "org.orekit.propagation.events": module(
                 "org.orekit.propagation.events",
-                AltitudeDetector=AltitudeDetector),
+                AltitudeDetector=AltitudeDetector,
+                EventDetectionSettings=EventDetectionSettings),
+            "org.orekit.attitudes": module(
+                "org.orekit.attitudes",
+                FrameAlignedProvider=FrameAlignedProvider),
             "org.orekit.propagation.events.handlers": module(
                 "org.orekit.propagation.events.handlers",
                 StopOnEvent=StopOnEvent),

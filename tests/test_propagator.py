@@ -123,6 +123,18 @@ def test_force_models(world):
     assert srp.spacecraft.cr == config.SRP_CR
 
 
+def test_attitude_is_aligned_with_the_orbit_frame(world):
+    # the default attitude of Orekit is aligned with an Earth frame and
+    # needs a frame transform for every state
+    from propagator import satellite
+    Moon = _moon()
+    orbit = _orbit(Moon)
+    sat = satellite(orbit, Moon, 250.0, object())
+    attitude = sat.propagator.getAttitudeProvider()
+    assert type(attitude).__name__ == "FrameAlignedProvider"
+    assert attitude.frame is orbit.getFrame() is Moon.inertialFrame
+
+
 def test_crash_detector_stops_at_the_lunar_radius(world):
     import orekit_setup
     from propagator import satellite
