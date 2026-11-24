@@ -446,8 +446,11 @@ def test_measure_keeps_the_raw_values(monkeypatch):
                                    stations.stationEnu, 0.1)
     np.testing.assert_array_equal(m.gdop, GDoP)
     np.testing.assert_array_equal(m.hdop, HDoP)
-    np.testing.assert_array_equal(m.dv, [np.nan] + [0.25] * 7)
-    assert m.mean_dv == (800.0 + 7 * 0.25) / 8
+    # the fake correction 0.25 km/s for the run is a rate per year in the
+    # result; the penalty of the NaN satellite is not scaled
+    rate = 0.25 * (dv.YEAR / (times[-1] - times[0]))
+    np.testing.assert_array_equal(m.dv, [np.nan] + [rate] * 7)
+    assert m.mean_dv == (800.0 + 7 * rate) / 8
 
 
 def test_measure_refuses_a_failed_propagation():

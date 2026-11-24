@@ -79,15 +79,18 @@ def test_default_file_has_the_values_of_the_old_config_py():
     assert s.orekit.data_file == os.path.join(REPO, "orekit-data.zip")
     assert s.orekit.jvm_max_heap == "2048m"
     assert s.constraints.penalty == 1.0e6
+    # the delta v limit is now a rate: the old 1.0 km/s for a 14-day run
+    # is 1.0 * 365.25 / 14 = 26.09 km/s per year, rounded to 26.1
     assert (s.constraints.max_gdop, s.constraints.max_hdop,
-            s.constraints.max_dv) == (10.0, 10.0, 1.0)
+            s.constraints.max_dv_per_year) == (10.0, 10.0, 26.1)
     # the old config.py had a limit of 60 satellites; config.yaml now has
     # no limit (null)
     assert s.constraints.max_satellites is None
     assert s.parallel.cpus == 8
     assert s.parallel.max_tasks_per_child is None
     assert s.optimiser.generations_dir == os.path.join(REPO, "generations")
-    assert s.results.max_dv == 0.1
+    # the old 0.1 km/s for a 14-day run, as a rate per year (2.609)
+    assert s.results.max_dv_per_year == 2.61
     assert s.results.output == os.path.join(REPO, "results", "results.csv")
 
 
@@ -351,7 +354,7 @@ def test_dumped_file_has_the_version_and_the_source(tmp_path):
     text = open(path, encoding="utf-8").read()
     assert "# source: %s\n" % original.source in text
     data = yaml.safe_load(text)
-    assert data["schema_version"] == config.SCHEMA_VERSION == 2
+    assert data["schema_version"] == config.SCHEMA_VERSION == 3
     assert "source" not in data
     # the sections are in the order of config.yaml, and each range is on
     # one line
@@ -371,15 +374,96 @@ def test_dump_replaces_an_old_file(tmp_path):
 
 def test_schema_version_is_checked(tmp_path):
     data = copy.deepcopy(default_data())
-    data["schema_version"] = 2
+    data["schema_version"] = 3
     assert config.read_settings(write(tmp_path, data)).moon.flattening == (
         0.0012)
-    # version 1 has the delta v without the turn of the line of apsides,
-    # so a run stored with it must not resume with the new delta v
-    for version in (1, 3):
-        data["schema_version"] = version
-        with pytest.raises(ValueError, match="schema_version %d" % version):
-            config.read_settings(write(tmp_path, data))
+    # a version from a later program is not read either
+    data["schema_version"] = 4
+    with pytest.raises(ValueError, match="schema_version 4") as error:
+        config.read_settings(write(tmp_path, data))
+    assert not isinstance(error.value, config.OldDeltaVError)
+
+
+def old_run_settings(tmp_path, version):
+    """A synthetic stored settings file of an older version: the old
+    limit keys in km/s for one run, as main.py wrote them."""
+    data = copy.deepcopy(default_data())
+    data["constraints"]["max_dv"] = 1.0
+    del data["constraints"]["max_dv_per_year"]
+    data["results"]["max_dv"] = 0.1
+    del data["results"]["max_dv_per_year"]
+    data = {"schema_version": version, **data}
+    return write(tmp_path, data)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_delta_v_schema_is_refused(tmp_path, version):
+    # versions 1 and 2 have the delta v in km/s for one run. Their
+    # generations cannot be compared with a delta v in km/s per year, so
+    # such a run must be started again
+    with pytest.raises(config.OldDeltaVError) as error:
+        config.read_settings(old_run_settings(tmp_path, version))
+    text = str(error.value)
+    assert "schema_version %d" % version in text
+    assert "delta v definition changed" in text
+    assert "km/s per run to km/s per year" in text
+    assert "Start the run again" in text
+    # it is a ValueError, as the other errors of a bad settings file
+    assert isinstance(error.value, ValueError)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_check_run_dv_unit_refuses_an_old_run(tmp_path, version):
+    # only the version is read: the old keys do not give another error
+    with pytest.raises(config.OldDeltaVError,
+                       match="km/s per run to km/s per year"):
+        config.check_run_dv_unit(old_run_settings(tmp_path, version))
+
+
+def test_check_run_dv_unit_accepts_a_current_run(tmp_path):
+    data = copy.deepcopy(default_data())
+    config.check_run_dv_unit(write(tmp_path, data))
+    data["schema_version"] = config.SCHEMA_VERSION
+    config.check_run_dv_unit(write(tmp_path, data))
+
+
+@pytest.mark.parametrize("section", ["constraints", "results"])
+def test_old_delta_v_key_names_the_new_key(tmp_path, section):
+    # a file of the current version with the old key name: pydantic
+    # refuses it with a message that names the old and the new key
+    data = copy.deepcopy(default_data())
+    data[section]["max_dv"] = data[section].pop("max_dv_per_year")
+    with pytest.raises(ValidationError) as error:
+        config.read_settings(write(tmp_path, data))
+    text = str(error.value)
+    assert "%s.max_dv is no longer a setting" % section in text
+    assert "%s.max_dv_per_year" % section in text
+    assert "km/s per year" in text
+
+
+@pytest.mark.parametrize("section", ["constraints", "results"])
+def test_old_delta_v_key_with_the_new_key_is_refused_too(tmp_path, section):
+    data = copy.deepcopy(default_data())
+    data[section]["max_dv"] = 1.0
+    with pytest.raises(ValidationError, match="max_dv is no longer"):
+        config.read_settings(write(tmp_path, data))
+
+
+@pytest.mark.parametrize("section", ["constraints", "results"])
+def test_delta_v_limit_must_be_positive(tmp_path, section):
+    with pytest.raises(ValidationError, match="max_dv_per_year"):
+        config.read_settings(changed(tmp_path, (section, "max_dv_per_year"),
+                                     0.0))
+
+
+def test_config_yaml_gives_the_derivation_of_the_delta_v_limits():
+    text = open(config.DEFAULT_CONFIG_FILE, encoding="utf-8").read()
+    assert "1.0 * 365.25 / 14 = 26.09" in text
+    assert "0.1 * 365.25 / 14 = 2.609" in text
+    # the rounded values are the old limits within 3 significant figures
+    s = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    assert s.constraints.max_dv_per_year == float("%.3g" % (1.0 * 365.25 / 14))
+    assert s.results.max_dv_per_year == float("%.3g" % (0.1 * 365.25 / 14))
 
 
 def test_diff_of_equal_settings_is_empty(tmp_path):

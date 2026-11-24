@@ -1,6 +1,6 @@
 # Simulates one constellation design and returns its performance:
-#   [3 sigma GDoP, 3 sigma HDoP, mean station-keeping delta v (km/s),
-#    number of satellites]
+#   [3 sigma GDoP, 3 sigma HDoP, mean station-keeping delta v (km/s per
+#    year), number of satellites]
 # The steps are:
 #   1. build the Moon, the surface sample points and the constellation
 #   2. propagate every satellite with Orekit, one day at a time for all the
@@ -38,8 +38,8 @@ from constellation import constellation
 from moon import moon
 
 # simulates one constellation design and returns its four values:
-#   [3 sigma GDoP, 3 sigma HDoP, mean delta v (km/s), t] (t an int), or
-#   the penalty four times if the propagation failed
+#   [3 sigma GDoP, 3 sigma HDoP, mean delta v (km/s per year), t] (t an
+#   int), or the penalty four times if the propagation failed
 # These are the legacy values of the record of designEvaluation() (see
 # evaluation.legacy_values), the same bit for bit as before the record
 # existed (tests/test_golden.py)

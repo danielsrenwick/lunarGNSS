@@ -24,8 +24,16 @@ The steps are:
                             from the angle between the two orbit normals,
                             plus the cost to turn the line of apsides back
                             (apsidal_rotation_angle())
+  7. per_year()             the correction for the run is divided by the
+                            time span it was measured over and multiplied
+                            by one year, so the objective is a rate in km/s
+                            per year that does not depend on the length of
+                            the run (simulation.duration)
 """
 import numpy as np
+
+# one Julian year in seconds, the time unit of the delta v rate
+YEAR = 365.25 * 86400.0
 
 
 # computes the osculating (instantaneous two-body) elements from position
@@ -171,7 +179,7 @@ def extrapolate_elements(start, end, c0, c1, t):
 # the unit vector at s times the angle between them, in the plane of the
 # two vectors. s = 0 gives d0 / |d0|, s = 1 gives d1 / |d1|, and other
 # values of s extend the turn. extrapolate_elements() uses it for the orbit
-# normal and station_keeping_dv() for the direction of the eccentricity
+# normal and correction_dv() for the direction of the eccentricity
 # vector. Two parallel vectors give d0 / |d0|. A zero vector has no
 # direction and gives NaN
 def turn_direction(d0, d1, s):
@@ -377,7 +385,39 @@ def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu,
     return dv / 1000
 
 
-# computes the station-keeping delta v of each satellite (km/s).
+# converts a delta v for the time span of the run into a rate per year.
+# dv (km/s, scalar or array) is the correction for the drift from the first
+# to the last sample time; times (T,) are the sample times in seconds.
+# Returns dv * YEAR / span in km/s per year, with span = t_end - t0, the
+# time over which the drift is measured. This assumes that the drift
+# continues at the same rate. Then a run of 28 days gives about twice the
+# correction of a run of 14 days, and the same rate.
+# With one sample only (span 0) nothing can drift, and the correction is
+# returned as it is (0, or NaN for an invalid orbit). A NaN stays NaN
+def per_year(dv, times):
+    times = np.asarray(times, dtype=float)
+    dv = np.asarray(dv, dtype=float)
+    span = float(np.max(times) - np.min(times))
+    if not span > 0.0:
+        return dv
+    return dv * (YEAR / span)
+
+
+# computes the station-keeping delta v rate of each satellite, in km/s per
+# year: the correction of correction_dv() for the run, converted with
+# per_year(). The arguments are those of correction_dv(). The rate does not
+# depend on simulation.duration, so the limits constraints.max_dv_per_year
+# and results.max_dv_per_year are equally strict for every run length.
+# NaN (an orbit that is not a closed ellipse) stays NaN
+def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
+                       max_fraction):
+    return per_year(correction_dv(times, inertial_pos, inertial_vel, periods,
+                                  mu, max_fraction), times)
+
+
+# computes the delta v (km/s) that puts each satellite back on its start
+# orbit at the end of the run: the total correction for the drift from the
+# first to the last sample time, not a rate (see station_keeping_dv()).
 # times (T,) are the sample times in seconds from the start, inertial_pos
 # and inertial_vel are (T, S, 3), and periods (S,) is the initial orbital
 # period of each satellite.
@@ -401,8 +441,8 @@ def calc_dv(start_a, start_e, start_normal, end_a, end_e, end_normal, mu,
 # (its cost is about 0 anyway, because it is proportional to e).
 # The helpers are looked up as module globals at each call, so a test can
 # still patch dv.calc_dv
-def station_keeping_dv(times, inertial_pos, inertial_vel, periods, mu,
-                       max_fraction):
+def correction_dv(times, inertial_pos, inertial_vel, periods, mu,
+                  max_fraction):
     times = np.asarray(times, dtype=float)
     nSats = inertial_pos.shape[1]
     startA, startE = np.empty(nSats), np.empty(nSats)

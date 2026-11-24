@@ -56,7 +56,9 @@ SETTINGS = {
     ("constraints", "max_satellites"): 60,
     ("constraints", "max_gdop"): 10.0,
     ("constraints", "max_hdop"): 10.0,
-    ("constraints", "max_dv"): 1.0,
+    # km/s per year. It was max_dv = 1.0 km/s for the run; the value is
+    # kept, so only the delta v changes in the golden file
+    ("constraints", "max_dv_per_year"): 1.0,
     # null: the problem definition of the original runs (4 constraints)
     ("constraints", "max_coverage_gap"): None,
 }

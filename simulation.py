@@ -196,7 +196,8 @@ def propagate_constellation(tracks, n_dates, rotations, min_radius,
 #                  analysis.constellationAnalysis gives them
 #   gdop, hdop     the DOP of every (sample time, surface point), NaN where
 #                  fewer than four satellites are visible
-#   dv             (S,) station-keeping delta v of each satellite (km/s),
+#   dv             (S,) station-keeping delta v rate of each satellite
+#                  (km/s per year, see dv.station_keeping_dv),
 #                  NaN for an orbit that is no longer a closed ellipse (the
 #                  value before the penalty replaces it)
 Measurements = namedtuple(
@@ -234,15 +235,16 @@ def measure(result, sma, times, stations, mu, t, *, min_elevation, penalty,
     threeSigGDoP = dop.dop_statistic(GDoP, penalty)
     threeSigHDoP = dop.dop_statistic(HDoP, penalty)
 
-    # station-keeping delta v of each satellite. The averaging period is
-    # the Keplerian period of the initial orbit of each satellite
+    # station-keeping delta v rate of each satellite (km/s per year). The
+    # averaging period is the Keplerian period of the initial orbit of
+    # each satellite
     initialA = np.asarray(sma, dtype=float)
     periods = 2.0 * np.pi * np.sqrt(initialA**3 / mu)
     rawDvs = dv.station_keeping_dv(times, result.inertialPos,
                                    result.inertialVel, periods, mu,
                                    max_fraction)
     # calc_dv() gives NaN for an orbit that is no longer a closed ellipse;
-    # such a satellite gets the penalty
+    # such a satellite gets the penalty (not scaled to one year)
     dvs = np.where(np.isnan(rawDvs), float(penalty), rawDvs)
     meanDv = float(np.mean(dvs))
 

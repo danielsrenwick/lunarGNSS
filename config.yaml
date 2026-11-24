@@ -20,7 +20,8 @@ simulation:
   # simulated time of each design, in seconds (here 14 days = 14 * 86400 s).
   # The DOP is sampled at 0, step_size, 2 * step_size, ... below duration,
   # and the station-keeping delta v compares the mean elements at the start
-  # with those at the end of this time. It must be at least 2 * step_size.
+  # with those at the end of this time (and is then scaled to one year).
+  # It must be at least 2 * step_size.
   # A longer time costs proportionally more simulation time per design. For
   # one sidereal month (about 27.3 days), use 28 days: 2419200.0
   duration: 1209600.0
@@ -45,7 +46,9 @@ moon:
 # station-keeping delta v: the start and end mean elements are averaged over
 # one orbital period, but each averaging window is at most this fraction of
 # the run. 0.5 is the largest value at which the two windows cannot overlap.
-# The delta v includes the cost to turn the line of apsides back (dv.py)
+# The delta v includes the cost to turn the line of apsides back (dv.py).
+# It is a rate in km/s per year: the correction for the run, divided by the
+# run time and multiplied by one year
 delta_v:
   window_max_fraction: 0.5
 
@@ -122,7 +125,12 @@ constraints:
   max_satellites: null
   max_gdop: 10.0
   max_hdop: 10.0
-  max_dv: 1.0        # km/s
+  # limit of the mean station-keeping delta v rate, in km/s per year. The
+  # delta v is the correction for the run divided by the run time and
+  # multiplied by one year (365.25 days), so the limit does not change with
+  # simulation.duration. The old limit was 1.0 km/s for a 14-day run:
+  # 1.0 * 365.25 / 14 = 26.09, rounded to 26.1 km/s per year
+  max_dv_per_year: 26.1
   # largest permitted fraction of the (time, surface point) DOP samples
   # without a GDoP or HDoP value (coverage gaps: fewer than four visible
   # satellites, or a singular geometry).
@@ -203,8 +211,10 @@ parallel:
 results:
   # ignore the first generations, as the population is still mostly random
   first_generation: 6
-  # filter on delta v, deliberately tighter than the optimiser constraint
-  max_dv: 0.1        # km/s
+  # filter on the delta v rate in km/s per year, deliberately tighter than
+  # the optimiser constraint. The old filter was 0.1 km/s for a 14-day run:
+  # 0.1 * 365.25 / 14 = 2.609, rounded to 2.61 km/s per year
+  max_dv_per_year: 2.61
   # weights for the relative impact of each objective (GDoP, HDoP, dV, T);
   # delta v is assumed to be the least important
   weights: [0.3, 0.3, 0.1, 0.3]

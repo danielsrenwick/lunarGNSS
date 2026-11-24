@@ -14,6 +14,7 @@ import types
 
 import numpy as np
 import pytest
+import yaml
 
 from fakes import fake_pymoo
 from fakes.eval_results import bug, failed, ok, rows_to_results
@@ -169,7 +170,7 @@ def test_constraints_use_config(main, monkeypatch):
     # second one with 70 satellites (no design is skipped)
     c = config.settings.constraints
     results = [[3.0, 2.0, 0.5, 20], [4.0, 1.0, 0.25, 70],
-               [12.0, 11.0, 1.5, 50]]
+               [12.0, 11.0, 30.0, 50]]
     seen = []
 
     def pool_handler(x):
@@ -199,9 +200,9 @@ def test_constraints_use_config(main, monkeypatch):
     np.testing.assert_allclose(G[:, 2], [2.0 - c.max_hdop, 1.0 - c.max_hdop,
                                          11.0 - c.max_hdop,
                                          c.penalty - c.max_hdop])
-    np.testing.assert_allclose(G[:, 3], [0.5 - c.max_dv, 0.25 - c.max_dv,
-                                         1.5 - c.max_dv,
-                                         c.penalty - c.max_dv])
+    np.testing.assert_allclose(G[:, 3], [0.5 - c.max_dv_per_year, 0.25 - c.max_dv_per_year,
+                                         30.0 - c.max_dv_per_year,
+                                         c.penalty - c.max_dv_per_year])
     # feasible, infeasible (only g1), infeasible, infeasible
     assert np.all(G[0] <= 0)
     assert G[1, 0] > 0 and np.all(G[1, 1:] < 0)
@@ -228,9 +229,9 @@ def test_designs_with_too_many_satellites_are_simulated(main, monkeypatch):
                                              [1.8, 1.2, 0.02, 100]])
     np.testing.assert_allclose(
         out["G"], [[70 - c.max_satellites, 2.0 - c.max_gdop,
-                    1.5 - c.max_hdop, 0.01 - c.max_dv],
+                    1.5 - c.max_hdop, 0.01 - c.max_dv_per_year],
                    [100 - c.max_satellites, 1.8 - c.max_gdop,
-                    1.2 - c.max_hdop, 0.02 - c.max_dv]])
+                    1.2 - c.max_hdop, 0.02 - c.max_dv_per_year]])
     np.testing.assert_array_equal(out["outcome"], [0.0, 0.0])
 
 
@@ -302,7 +303,7 @@ def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
     assert len(seen) == 1
     np.testing.assert_allclose(G[0], [0.0, 3.0 - config.settings.constraints.max_gdop,
                                       2.0 - config.settings.constraints.max_hdop,
-                                      0.5 - config.settings.constraints.max_dv])
+                                      0.5 - config.settings.constraints.max_dv_per_year])
 
 
 def test_constraints_follow_changed_settings(main, monkeypatch):
@@ -310,7 +311,7 @@ def test_constraints_follow_changed_settings(main, monkeypatch):
                         lambda x: [ok(3.0, 2.0, 0.5, 20)])
     monkeypatch.setattr(config.settings.constraints, "max_gdop", 2.5)
     monkeypatch.setattr(config.settings.constraints, "max_hdop", 1.0)
-    monkeypatch.setattr(config.settings.constraints, "max_dv", 0.1)
+    monkeypatch.setattr(config.settings.constraints, "max_dv_per_year", 0.1)
     monkeypatch.setattr(config.settings.constraints, "max_satellites", 30)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]])
     F, G = main.iterationProblem().evaluate(x)
@@ -1474,6 +1475,40 @@ def test_resume_into_the_folder_of_another_run_stops(main, monkeypatch,
                    "--generations-dir", str(other)])
     assert os.listdir(str(other)) == ["settings.yaml"]
     assert main._test_contexts == []
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_resume_of_a_run_with_the_old_delta_v_stops(main, monkeypatch,
+                                                    tmp_path, version):
+    # a synthetic stored run of an older version: its generations have the
+    # delta v in km/s for the run, which cannot be compared with the new
+    # delta v in km/s per year. The stored file has the old key names
+    folder = stored_run(main, monkeypatch, tmp_path, {})
+    path = folder / "settings.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["schema_version"] = version
+    data["constraints"]["max_dv"] = 1.0
+    del data["constraints"]["max_dv_per_year"]
+    data["results"]["max_dv"] = 0.1
+    del data["results"]["max_dv_per_year"]
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    before = {name: (folder / name).read_bytes()
+              for name in os.listdir(str(folder))}
+    seen = recording_results(main, monkeypatch)
+
+    with pytest.raises(config.OldDeltaVError) as info:
+        main.main(["--resume", str(folder / "evolution_1.npy")])
+    message = str(info.value)
+    assert "schema_version %d" % version in message
+    assert ("delta v definition changed from km/s per run to km/s per "
+            "year" in message)
+    assert "Start the run again" in message
+    # nothing was simulated, no pool was made and the folder is unchanged
+    assert seen == []
+    assert main._test_contexts == []
+    assert {name: (folder / name).read_bytes()
+            for name in os.listdir(str(folder))} == before
+    assert config.settings.source == config.DEFAULT_CONFIG_FILE
 
 
 def test_resume_without_stored_settings_warns(main, monkeypatch, tmp_path,

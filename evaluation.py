@@ -83,8 +83,8 @@ class EvalResult:
     # a BUG; "" if there was no failure
     message: str = ""
     # the legacy objectives, exactly as before: the 3 sigma GDoP and HDoP
-    # with each gap counted as the penalty, and the mean delta v (km/s)
-    # with each NaN counted as the penalty. NaN if the design was not
+    # with each gap counted as the penalty, and the mean delta v (km/s
+    # per year) with each NaN counted as the penalty. NaN if the design was not
     # measured (encode() gives such designs the penalty)
     gdop_3sigma: float = math.nan
     hdop_3sigma: float = math.nan
@@ -94,7 +94,7 @@ class EvalResult:
     gap_fraction: float = math.nan
     gdop: CoveredStats = NO_STATS
     hdop: CoveredStats = NO_STATS
-    # delta v of each satellite (km/s), NaN kept
+    # delta v rate of each satellite (km/s per year), NaN kept
     dv: tuple = ()
     n_nan_dv: int = 0
     # the failure of the propagation (see simulation.PropagationResult)
@@ -253,11 +253,12 @@ def _covered_objective(stats, penalty):
 #
 # With constraints.max_coverage_gap None (the default), the numbers are
 # those of the old iterationProblem._evaluate bit for bit:
-#   F = [3 sigma GDoP, 3 sigma HDoP, mean delta v, t]; a failed design
+#   F = [3 sigma GDoP, 3 sigma HDoP, mean delta v, t]; the delta v is a
+#       rate in km/s per year (dv.station_keeping_dv); a failed design
 #       gets the penalty for all four (also for t). A DOP sample without a
 #       value counts as the penalty
 #   G = [t - max_satellites, gdop - max_gdop, hdop - max_hdop,
-#        dv - max_dv], with t from x
+#        dv - max_dv_per_year], with t from x
 #
 # With max_satellites None, there is no first column t - max_satellites:
 # a design with any number of satellites can be feasible. The number of
@@ -304,7 +305,7 @@ def encode(results, x, limits):
         columns.append(nSats - limits.max_satellites)
     columns.append(gdop - limits.max_gdop)
     columns.append(hdop - limits.max_hdop)
-    columns.append(deltav - limits.max_dv)
+    columns.append(deltav - limits.max_dv_per_year)
     F = np.column_stack([gdop, hdop, deltav, t])
     if gapLimit is None:
         G = np.column_stack(columns)

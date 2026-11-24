@@ -45,8 +45,23 @@ RUN_SETTINGS_FILE = "settings.yaml"
 # objectives that it cannot compare with its earlier generations.
 #   1  the first stored settings
 #   2  the delta v also counts the turn of the line of apsides (dv.py)
+#   3  the delta v is a rate in km/s per year, not the total for one run,
+#      and the limits are constraints.max_dv_per_year and
+#      results.max_dv_per_year
 # A settings file without the key (config.yaml) is read as this version
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+# the first version with the delta v in km/s per year. An older stored
+# run has the delta v in km/s for the run, so its generations cannot be
+# compared with the new values (see read_settings)
+FIRST_DV_PER_YEAR_VERSION = 3
+
+
+# a stored settings file of a version before FIRST_DV_PER_YEAR_VERSION: its
+# run has the delta v in km/s for the run, not in km/s per year.
+# main.py --resume and dataPrep.py stop with this error (read_settings)
+class OldDeltaVError(ValueError):
+    pass
+
 
 Positive = Annotated[float, Field(gt=0)]
 NonNegative = Annotated[float, Field(ge=0)]
@@ -160,7 +175,30 @@ class Orekit(_Section):
     jvm_max_heap: Optional[Annotated[str, Field(pattern=r"^\d+[kKmMgG]?$")]]
 
 
+# keys that have a new name. A file with the old name gets an error that
+# gives the new name and the new unit, not only "extra inputs are not
+# permitted". max_dv was the delta v for one run in km/s;
+# max_dv_per_year is a rate in km/s per year (dv.station_keeping_dv)
+_RENAMED_DV_KEY = ("max_dv", "max_dv_per_year")
+
+
+def _reject_old_dv_key(section, data):
+    old, new = _RENAMED_DV_KEY
+    if isinstance(data, dict) and old in data:
+        raise ValueError(
+            "%s.%s is no longer a setting: the delta v is now a rate in "
+            "km/s per year. Use %s.%s (km/s per year) instead; a limit of "
+            "X km/s for a 14-day run is about X * 365.25 / 14 km/s per year"
+            % (section, old, section, new))
+    return data
+
+
 class Constraints(_Section):
+    @model_validator(mode="before")
+    @classmethod
+    def _renamed(cls, data):
+        return _reject_old_dv_key("constraints", data)
+
     penalty: Positive
     # None (null in the file): no limit on the number of satellites, so a
     # design with any number can be feasible (the number of satellites is
@@ -169,7 +207,9 @@ class Constraints(_Section):
     max_satellites: Optional[PositiveInt] = None
     max_gdop: Positive
     max_hdop: Positive
-    max_dv: Positive  # km/s
+    # limit of the mean station-keeping delta v rate, in km/s per year
+    # (constraint dv - max_dv_per_year, see evaluation.encode)
+    max_dv_per_year: Positive
     # None: a DOP sample without a value (fewer than four visible
     # satellites, or a singular geometry) counts as the penalty in the 3
     # sigma GDoP and HDoP (with max_satellites 60, this is the problem
@@ -260,8 +300,14 @@ class Parallel(_Section):
 
 
 class Results(_Section):
+    @model_validator(mode="before")
+    @classmethod
+    def _renamed(cls, data):
+        return _reject_old_dv_key("results", data)
+
     first_generation: PositiveInt
-    max_dv: Positive  # km/s
+    # limit of the mean delta v rate in dataPrep.py, in km/s per year
+    max_dv_per_year: Positive
     # one weight for each objective (GDoP, HDoP, dV, T)
     weights: tuple[NonNegative, NonNegative, NonNegative, NonNegative]
     theta: NonNegative
@@ -291,6 +337,33 @@ def config_file():
     return os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG_FILE
 
 
+# raises OldDeltaVError if `version` (the schema_version of the stored
+# settings file `path`) is from before FIRST_DV_PER_YEAR_VERSION: that run
+# has the delta v in km/s for the run, not in km/s per year
+def _check_dv_version(path, version):
+    if (isinstance(version, int) and not isinstance(version, bool)
+            and version < FIRST_DV_PER_YEAR_VERSION):
+        raise OldDeltaVError(
+            "%s: schema_version %d is a run with the old delta v "
+            "definition. The delta v definition changed from km/s per run "
+            "to km/s per year (and constraints.max_dv is now "
+            "constraints.max_dv_per_year), so the objectives of this run "
+            "cannot be compared with new ones. Start the run again with "
+            "the current settings." % (path, version))
+
+
+# checks only the delta v unit of the stored settings file `path` of a
+# run: raises OldDeltaVError for a file of a version before
+# FIRST_DV_PER_YEAR_VERSION. The other keys are not read, so this also
+# works when the limits come from another file (dataPrep.py --config)
+def check_run_dv_unit(path):
+    path = os.path.abspath(path)
+    with open(path, encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if isinstance(data, dict):
+        _check_dv_version(path, data.get("schema_version", SCHEMA_VERSION))
+
+
 # reads and checks a settings file and returns a new Settings object
 def read_settings(path):
     path = os.path.abspath(path)
@@ -303,6 +376,7 @@ def read_settings(path):
     # schema_version is not a setting: it tells which layout a stored file
     # has (see dump_settings)
     version = data.pop("schema_version", SCHEMA_VERSION)
+    _check_dv_version(path, version)
     if version != SCHEMA_VERSION:
         raise ValueError("%s: schema_version %r is not supported (this "
                          "program reads version %d)" %

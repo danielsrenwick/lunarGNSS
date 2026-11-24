@@ -13,6 +13,7 @@ import sys
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 import config
 import dataPrep
@@ -189,11 +190,11 @@ def test_filters_keep_designs_within_limits_only(monkeypatch):
     rows = {
         1.0: ok,                                         # kept
         2.0: [config.settings.constraints.max_gdop, config.settings.constraints.max_hdop,          # kept: limits included
-              config.settings.results.max_dv, config.settings.constraints.max_satellites],
+              config.settings.results.max_dv_per_year, config.settings.constraints.max_satellites],
         3.0: [0.0, 0.0, 0.0, 0.0],                       # kept: lower limits
         4.0: [config.settings.constraints.max_gdop + 0.1, 1.5, 0.02, 24.0],   # GDoP too high
         5.0: [3.0, config.settings.constraints.max_hdop + 0.1, 0.02, 24.0],   # HDoP too high
-        6.0: [3.0, 1.5, 0.5, 24.0],                      # dV above report limit
+        6.0: [3.0, 1.5, 5.0, 24.0],                      # dV above report limit
         7.0: [3.0, 1.5, 0.02, config.settings.constraints.max_satellites + 1],  # too many satellites
         8.0: [-1.0, 1.5, 0.02, 24.0],                    # negative GDoP
         9.0: [config.settings.constraints.penalty] * 3 + [24.0],              # failed simulation
@@ -206,8 +207,8 @@ def test_filters_keep_designs_within_limits_only(monkeypatch):
 
 def test_dv_report_limit_is_tighter_than_optimiser_limit():
     # M3: the two limits come from config.py
-    assert config.settings.results.max_dv < config.settings.constraints.max_dv
-    df = frame([design([3.0, 1.5, config.settings.constraints.max_dv, 24.0])])
+    assert config.settings.results.max_dv_per_year < config.settings.constraints.max_dv_per_year
+    df = frame([design([3.0, 1.5, config.settings.constraints.max_dv_per_year, 24.0])])
     assert len(dataPrep.build_results(df)) == 0
 
 
@@ -510,7 +511,7 @@ def test_design_limits_from_settings():
     assert dataPrep.design_limits(s) == {
         "max_gdop": s.constraints.max_gdop,
         "max_hdop": s.constraints.max_hdop,
-        "max_dv": s.results.max_dv,
+        "max_dv_per_year": s.results.max_dv_per_year,
         "max_satellites": s.constraints.max_satellites,
     }
 
@@ -519,8 +520,8 @@ def test_design_limits_take_max_dv_from_the_results_settings(tmp_path):
     run = config.read_settings(stored_settings(tmp_path, 4.0, 0.05))
     limits = dataPrep.design_limits(run, config.settings)
     assert limits["max_gdop"] == 4.0
-    assert limits["max_dv"] == config.settings.results.max_dv
-    assert dataPrep.design_limits(run)["max_dv"] == 0.05
+    assert limits["max_dv_per_year"] == config.settings.results.max_dv_per_year
+    assert dataPrep.design_limits(run)["max_dv_per_year"] == 0.05
 
 
 def test_filter_designs_takes_the_limits(monkeypatch):
@@ -535,9 +536,9 @@ def test_filter_designs_takes_the_limits(monkeypatch):
     }
     df = frame([design(f, x=[a, 0, 0, 0, 3, 3, 0]) for a, f in rows.items()])
     kept = dataPrep.filter_designs(df, max_gdop=2.0, max_hdop=1.0,
-                                   max_dv=0.1, max_satellites=10)
+                                   max_dv_per_year=0.1, max_satellites=10)
     assert list(kept['a']) == [1.0]
-    limits = {"max_gdop": 2.0, "max_hdop": 1.0, "max_dv": 0.1,
+    limits = {"max_gdop": 2.0, "max_hdop": 1.0, "max_dv_per_year": 0.1,
               "max_satellites": 10}
     results = dataPrep.build_results(df, [0.25] * 4, 5.0, limits)
     assert list(results['a']) == [1.0]
@@ -562,11 +563,11 @@ def test_main_reads_the_settings_once_and_passes_them(monkeypatch, tmp_path):
                      dataPrep.design_limits(s))]
 
 
-def stored_settings(folder, max_gdop, max_dv):
+def stored_settings(folder, max_gdop, max_dv_per_year):
     """Writes synthetic settings of a run, as main.py stores them."""
     values = config.read_settings(config.DEFAULT_CONFIG_FILE)
     values.constraints.max_gdop = max_gdop
-    values.results.max_dv = max_dv
+    values.results.max_dv_per_year = max_dv_per_year
     return config.dump_settings(values, str(folder / "settings.yaml"))
 
 
@@ -592,11 +593,11 @@ def test_main_takes_the_limits_stored_with_the_run(monkeypatch, tmp_path,
                    "--output", str(tmp_path / "results.csv")])
     s = config.settings
     # the constraint limits of the run; the whole results section (the
-    # weights, theta and max_dv) of the settings file
+    # weights, theta and max_dv_per_year) of the settings file
     assert seen == [(s.results.weights, s.results.theta,
                      dataPrep.design_limits(config.read_settings(path), s))]
     assert seen[0][2]["max_gdop"] == 4.0
-    assert seen[0][2]["max_dv"] == s.results.max_dv != 0.05
+    assert seen[0][2]["max_dv_per_year"] == s.results.max_dv_per_year != 0.05
     assert path in capsys.readouterr().out
     # the shared settings did not change
     assert s.constraints.max_gdop == 10.0
@@ -611,7 +612,70 @@ def test_main_config_option_wins_over_the_stored_settings(monkeypatch,
     path = stored_settings(live, 6.0, 0.08)
     dataPrep.main(["--config", path, "--generations-dir", str(tmp_path),
                    "--output", str(tmp_path / "results.csv")])
-    assert seen[0][2]["max_gdop"] == 6.0 and seen[0][2]["max_dv"] == 0.08
+    assert seen[0][2]["max_gdop"] == 6.0 and seen[0][2]["max_dv_per_year"] == 0.08
+
+
+def old_stored_settings(folder, version):
+    """Writes synthetic stored settings of an older version: the delta v
+    limits under the old keys, in km/s for one run."""
+    values = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    path = config.dump_settings(values, str(folder / "settings.yaml"))
+    data = yaml.safe_load(open(path, encoding="utf-8"))
+    data["schema_version"] = version
+    data["constraints"]["max_dv"] = data["constraints"].pop("max_dv_per_year")
+    data["results"]["max_dv"] = data["results"].pop("max_dv_per_year")
+    with open(path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(data, handle, sort_keys=False)
+    return path
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_main_stops_for_a_run_with_the_old_delta_v(monkeypatch, tmp_path,
+                                                   version):
+    # the generations of the run have the delta v in km/s for the run, so
+    # the limits in km/s per year must not filter them
+    seen = spy_on_limits(monkeypatch)
+    old_stored_settings(tmp_path, version)
+    with pytest.raises(config.OldDeltaVError,
+                       match="delta v definition changed"):
+        dataPrep.main(["--generations-dir", str(tmp_path),
+                       "--output", str(tmp_path / "results.csv")])
+    assert seen == []
+    assert not (tmp_path / "results.csv").exists()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_main_stops_for_the_old_delta_v_also_with_config(monkeypatch,
+                                                         tmp_path, version):
+    # --config gives the limits, but the dV values of the stored run are
+    # still in km/s for the run, so the per-year limit must not filter
+    # them. The check comes before the generations are loaded
+    loaded = []
+    monkeypatch.setattr(dataPrep, "load_generations",
+                        lambda *args: loaded.append(args))
+    old_stored_settings(tmp_path, version)
+    live = tmp_path / "live"
+    live.mkdir()
+    path = stored_settings(live, 6.0, 0.08)
+    with pytest.raises(config.OldDeltaVError,
+                       match="schema_version %d" % version):
+        dataPrep.main(["--config", path, "--generations-dir", str(tmp_path),
+                       "--output", str(tmp_path / "results.csv")])
+    assert loaded == []
+    assert not (tmp_path / "results.csv").exists()
+
+
+def test_main_with_config_reads_a_current_stored_run(monkeypatch, tmp_path):
+    # a stored file of the current version passes the check, and --config
+    # still gives the limits
+    seen = spy_on_limits(monkeypatch)
+    stored_settings(tmp_path, 4.0, 0.05)
+    live = tmp_path / "live"
+    live.mkdir()
+    path = stored_settings(live, 6.0, 0.08)
+    dataPrep.main(["--config", path, "--generations-dir", str(tmp_path),
+                   "--output", str(tmp_path / "results.csv")])
+    assert seen[0][2]["max_dv_per_year"] == 0.08
 
 
 def test_limit_settings(tmp_path):
@@ -629,17 +693,17 @@ def test_filter_without_a_satellite_limit_keeps_large_designs(monkeypatch):
     df = frame([design([3.0, 1.5, 0.02, 24.0], x=[1.0, 0, 0, 0, 3, 3, 0]),
                 design([3.0, 1.5, 0.02, 100.0], x=[2.0, 0, 0, 0, 10, 10, 0])])
     kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
-                                   max_dv=0.1, max_satellites=None)
+                                   max_dv_per_year=0.1, max_satellites=None)
     assert sorted(kept['T']) == [24.0, 100.0]
     kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
-                                   max_dv=0.1, max_satellites=60)
+                                   max_dv_per_year=0.1, max_satellites=60)
     assert sorted(kept['T']) == [24.0]
     # without the argument, the limit comes from the settings
     monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
     kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
-                                   max_dv=0.1)
+                                   max_dv_per_year=0.1)
     assert sorted(kept['T']) == [24.0, 100.0]
     monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
     kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
-                                   max_dv=0.1)
+                                   max_dv_per_year=0.1)
     assert sorted(kept['T']) == [24.0]

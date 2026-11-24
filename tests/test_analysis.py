@@ -223,9 +223,9 @@ def test_dv_sees_a_raan_change(world, monkeypatch):
     expected = expected_raan_drift_dv(mu, 6000.0e3, math.radians(55.0), shift)
     # the whole drift from the first to the last sample is seen, although
     # the averaging windows (one period, about 11.6 h) are centred inside
-    # the run
-    assert result[2] == pytest.approx(expected, rel=1e-4)
-    assert result[2] > 0.01
+    # the run. The objective is this correction as a rate per year
+    assert result[2] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
+    assert result[2] > 0.01 * dv.YEAR / span
 
 
 def test_dv_not_zero_when_period_longer_than_run(world):
@@ -243,7 +243,7 @@ def test_dv_not_zero_when_period_longer_than_run(world):
     expected = expected_raan_drift_dv(mu, 12000.0e3, math.radians(55.0),
                                       shift)
     assert result[2] > 0.0
-    assert result[2] == pytest.approx(expected, rel=1e-4)
+    assert result[2] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
 
 
 # synthetic circular orbit whose plane is given by inclination inc(t) and
@@ -286,11 +286,16 @@ def test_station_keeping_dv_sees_the_whole_drift_for_every_a(a_km):
     pos, vel = circular_states(times, a, inc, raan, mu)
     period = 2 * math.pi * math.sqrt(a**3 / mu)
 
-    result = dv.station_keeping_dv(
+    result = dv.correction_dv(
         times, pos[:, None], vel[:, None], np.array([period]), mu,
         config.settings.delta_v.window_max_fraction)
     expected = expected_raan_drift_dv(mu, a, inc, shift)
     assert result[0] == pytest.approx(expected, rel=1e-4)
+    # the objective is the same correction as a rate per year
+    rate = dv.station_keeping_dv(
+        times, pos[:, None], vel[:, None], np.array([period]), mu,
+        config.settings.delta_v.window_max_fraction)
+    assert rate[0] == pytest.approx(expected * dv.YEAR / span, rel=1e-4)
 
 
 def test_station_keeping_dv_ignores_short_period_oscillation():

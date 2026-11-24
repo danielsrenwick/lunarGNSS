@@ -184,10 +184,18 @@ runs; with the same values, the file is kept. A new run also stops
 
 The key schema_version changes when the layout of the file changes, or
 when the same settings give other objective values. Version 2 has the
-delta v with the turn of the line of apsides. main.py does not read a
-settings.yaml of another version, so a run stored with version 1 cannot
-resume with the new delta v; start a new run. dataPrep.py also stops for
-such a run; give it --config FILE to use the limits of that file.
+delta v with the turn of the line of apsides. Version 3 has the delta v
+as a rate in km/s per year, with the limits constraints.max_dv_per_year
+and results.max_dv_per_year (they were max_dv, in km/s for one run).
+main.py does not read a settings.yaml of another version. For a run
+stored with version 1 or 2, main.py --resume and dataPrep.py stop with
+OldDeltaVError: the delta v definition changed from km/s per run to km/s
+per year, so the generations of that run cannot be compared with new
+values. Start the run again. dataPrep.py stops for such a run also with
+--config FILE, because the dV values of the run are in km/s for the run
+and the per-year limit does not apply to them. A folder without
+settings.yaml (a run from before the settings were stored) cannot be
+checked; its dV values are in km/s for the run too.
 
 main.py --resume FILE uses the settings.yaml in the folder of FILE, not
 config.yaml. It prints each key that differs from config.yaml (or from the
@@ -204,8 +212,8 @@ a design.
 dataPrep.py takes the constraint limits (constraints.max_gdop, max_hdop,
 max_satellites) from the settings.yaml of the generations folder, so that
 they are the limits of the run. --config FILE gives the limits of that
-file instead. The results section (max_dv, weights, theta) always comes
-from the current settings file.
+file instead. The results section (max_dv_per_year, weights, theta)
+always comes from the current settings file.
 
 Prepare the results
 -------------------
@@ -215,11 +223,11 @@ This loads generations N = results.first_generation (6) up to the last saved
 one, keeps the designs within the constraint limits of the run
 (constraints.max_gdop, constraints.max_hdop, constraints.max_satellites
 if it is not null, from settings.yaml in the generations folder, else from the settings file;
-see above) and within results.max_dv, removes duplicates, normalises the
-objectives once over all the kept designs and adds the PBI decomposition
-value "Decomp" with results.weights and results.theta (lower is better).
-The whole results section (max_dv, weights, theta) comes from the current
-settings file (config.yaml or --config FILE), not from the run. The
+see above) and within results.max_dv_per_year, removes duplicates,
+normalises the objectives once over all the kept designs and adds the PBI
+decomposition value "Decomp" with results.weights and results.theta
+(lower is better). The whole results section (max_dv_per_year, weights,
+theta) comes from the current settings file (config.yaml or --config FILE), not from the run. The
 default output is results.output (results/results.csv).
 
 Station-keeping delta v
@@ -243,6 +251,19 @@ degrees in 14 days at a = 10,000 km, and by tens of degrees above about
 the start and the end orbit. This cost is added to the two burns for a,
 e and the plane, so the total is an upper limit. It is 0 for a circular
 orbit.
+
+The objective is a rate in km/s per year, not the correction for one run.
+dv.station_keeping_dv divides the correction by the time span from the
+first to the last sample and multiplies it by one year (365.25 days).
+For a drift at a constant rate, a run of 28 days thus gives the same
+value as a run of 14 days, so constraints.max_dv_per_year and
+results.max_dv_per_year are equally strict for every
+simulation.duration. The defaults are the old limits for a 14-day run:
+1.0 km/s * 365.25 / 14 = 26.1 km/s per year for the optimiser and
+0.1 km/s * 365.25 / 14 = 2.61 km/s per year for dataPrep.py. A satellite
+whose orbit is no longer a closed ellipse still gets the penalty
+(constraints.penalty), which is not scaled. The dV column of
+results.csv is in km/s per year too.
 
 Data files
 ----------

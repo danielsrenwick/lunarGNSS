@@ -685,8 +685,8 @@ def test_station_keeping_dv_charges_a_slow_apsidal_turn():
     pos, vel = kepler_states(times, a, e, i, raan, aop)
     period = 2 * np.pi * np.sqrt(a**3 / MU)
 
-    result = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
-                                   np.array([period]), MU, 0.5)
+    result = dv.correction_dv(times, pos[:, None], vel[:, None],
+                              np.array([period]), MU, 0.5)
 
     # the only cost is the apsidal turn; the window means of a turning
     # vector are slightly shorter than e, so the tolerance is 1e-4
@@ -733,8 +733,8 @@ def test_station_keeping_dv_node_drift_turns_the_apsides_by_cos_i():
                                                       1.0)]
     period = 2 * np.pi * np.sqrt(a**3 / MU)
 
-    result = dv.station_keeping_dv(times, pos[:, None], vel[:, None],
-                                   np.array([period]), MU, 0.5)
+    result = dv.correction_dv(times, pos[:, None], vel[:, None],
+                              np.array([period]), MU, 0.5)
 
     h0, h1 = normal(i, 0.0), normal(i, shift)
     v0, v1 = e_vector(e, i, 0.0, 1.0), e_vector(e, i, shift, 1.0)
@@ -771,3 +771,116 @@ def test_station_keeping_dv_short_runs_and_a_nan_satellite():
             if count == 1:
                 # one sample: nothing has drifted
                 np.testing.assert_array_equal(result[:2], [0.0, 0.0])
+
+
+# ---------------------------------------------------------------------------
+# delta v as a rate per year
+# ---------------------------------------------------------------------------
+def test_year_is_a_julian_year():
+    assert dv.YEAR == 31557600.0
+
+
+def test_per_year_divides_by_the_span_and_multiplies_by_a_year():
+    # 14 days of samples every 900 s: the span is 14 days less one step
+    times = np.arange(0.0, 14 * 86400.0, 900.0)
+    span = 14 * 86400.0 - 900.0
+    result = dv.per_year(np.array([0.0, 0.01, np.nan]), times)
+    np.testing.assert_array_equal(result[:2],
+                                  [0.0, 0.01 * (31557600.0 / span)])
+    # a NaN stays NaN, so the caller can still give it the penalty
+    assert np.isnan(result[2])
+    # the span is from the first to the last sample time, not from 0
+    shifted = dv.per_year(0.02, times + 5000.0)
+    assert float(shifted) == 0.02 * (dv.YEAR / span)
+    # a span of exactly one year gives the correction itself
+    assert float(dv.per_year(0.3, [0.0, dv.YEAR])) == 0.3
+
+
+def test_per_year_with_one_sample_keeps_the_correction():
+    # one sample: nothing can drift, and 0 / 0 must not give NaN
+    np.testing.assert_array_equal(dv.per_year([0.0, 0.0], [0.0]), [0.0, 0.0])
+    assert np.isnan(dv.per_year([np.nan], [100.0])[0])
+
+
+def test_station_keeping_dv_is_the_correction_per_year(monkeypatch):
+    # calc_dv is replaced by a fake that gives a known correction, so the
+    # test sees only the conversion
+    monkeypatch.setattr(dv, "calc_dv",
+                        lambda *args, **kwargs: np.array([0.05, np.nan]))
+    times = np.arange(0.0, 2 * 86400.0, 600.0)
+    pos, vel = kepler_states(times, 8000e3, 0.1, 0.5, 0.2, 1.0)
+    pos, vel = np.stack([pos, pos], 1), np.stack([vel, vel], 1)
+    period = 2 * np.pi * np.sqrt(8000e3**3 / MU)
+    result = dv.station_keeping_dv(times, pos, vel, np.array([period] * 2),
+                                   MU, 0.5)
+    assert result[0] == 0.05 * (dv.YEAR / (times[-1] - times[0]))
+    assert np.isnan(result[1])
+
+
+def linear_raan_drift(days, rate, a=6000e3, e=0.0, i=np.radians(55.0),
+                      step=900.0):
+    """States of one satellite whose RAAN drifts at `rate` rad/s, linear
+    in time, sampled every `step` s below `days` days."""
+    times = np.arange(0.0, days * 86400.0, step)
+    pos = np.empty((times.size, 3))
+    vel = np.empty((times.size, 3))
+    for k, t in enumerate(times):
+        p, v = kepler_states([t], a, e, i, rate * t, 1.0)
+        pos[k], vel[k] = p[0], v[0]
+    period = 2 * np.pi * np.sqrt(a**3 / MU)
+    return times, pos[:, None], vel[:, None], np.array([period])
+
+
+def test_same_linear_drift_over_14_and_28_days_gives_the_same_rate():
+    # the RAAN drifts by 0.1 deg per day, the same drift in both runs. The
+    # 28-day run needs about twice the correction of the 14-day run, but
+    # the rate per year is the same. The plane change costs
+    # 2 v sin(angle / 2), which is not exactly linear in the angle, so the
+    # two rates agree to about angle^2 / 24 (1e-4 here), not exactly
+    rate = np.radians(0.1) / 86400.0
+    runs = {}
+    for days in (14, 28):
+        args = linear_raan_drift(days, rate)
+        runs[days] = (dv.correction_dv(*args, MU, 0.5)[0],
+                      dv.station_keeping_dv(*args, MU, 0.5)[0], args[0])
+    total14, rate14, times14 = runs[14]
+    total28, rate28, times28 = runs[28]
+    assert total28 / total14 == pytest.approx(
+        (times28[-1] / times14[-1]), rel=1e-3)
+    assert rate28 == pytest.approx(rate14, rel=2e-4)
+
+    # the rate by hand: the plane turns by dRAAN sin(i) for a small RAAN
+    # change, so the cost per year is v x (0.1 deg per day x 365.25 days)
+    # x sin(55 deg) for v = sqrt(mu / a) = 904.2 m/s: 0.472 km/s per year
+    v = np.sqrt(MU / 6000e3)
+    byHand = v * np.radians(0.1 * 365.25) * np.sin(np.radians(55.0)) / 1000
+    assert rate14 == pytest.approx(byHand, rel=1e-2)
+    assert rate14 == pytest.approx(0.472, rel=1e-2)
+
+
+def test_same_linear_semi_major_axis_drift_gives_the_same_rate():
+    # a coplanar circular orbit whose radius drops by 2 m per day: the
+    # Hohmann cost is about |da| v / (2 a) for a small da, linear in the
+    # drift, so the 14-day and the 28-day rates agree closely
+    mu, a0 = MU, 6000e3
+    rates = []
+    for days in (14, 28):
+        times = np.arange(0.0, days * 86400.0, 900.0)
+        radius = a0 - 2.0 * times / 86400.0
+        n = np.sqrt(mu / radius**3)
+        # the phase is the integral of the mean motion, so the samples lie
+        # on circles; only the radius matters for the elements here
+        u = np.cumsum(np.concatenate([[0.0], n[:-1] * 900.0]))
+        pos = np.stack([radius * np.cos(u), radius * np.sin(u),
+                        np.zeros_like(u)], -1)
+        speed = np.sqrt(mu / radius)
+        vel = np.stack([-speed * np.sin(u), speed * np.cos(u),
+                        np.zeros_like(u)], -1)
+        period = 2 * np.pi * np.sqrt(a0**3 / mu)
+        rates.append(dv.station_keeping_dv(times, pos[:, None], vel[:, None],
+                                           np.array([period]), mu, 0.5)[0])
+    assert rates[1] == pytest.approx(rates[0], rel=1e-4)
+    # by hand: 2 m per day for a year is 730.5 m, and 730.5 v / (2 a)
+    # with v = 904.2 m/s and a = 6000 km is 0.055 m/s per year
+    byHand = 2.0 * 365.25 * np.sqrt(mu / a0) / (2 * a0) / 1000
+    assert rates[0] == pytest.approx(byHand, rel=1e-3)

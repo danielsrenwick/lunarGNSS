@@ -17,10 +17,14 @@
 # run (settings.yaml in the generations folder, written by main.py), so
 # that these are the limits that the optimiser used. --config FILE, or a
 # folder without settings.yaml, gives the limits of that settings file
-# instead. The whole results section (results.max_dv, results.weights and
-# results.theta) always comes from the current settings file (config.yaml
-# or --config FILE): these are choices of the post-processing, not of the
-# run, so a change to them in config.yaml takes effect.
+# instead. The whole results section (results.max_dv_per_year,
+# results.weights and results.theta) always comes from the current
+# settings file (config.yaml or --config FILE): these are choices of the
+# post-processing, not of the run, so a change to them in config.yaml
+# takes effect.
+# A run whose settings.yaml has a schema_version before 3 has the delta v
+# in km/s for the run, not in km/s per year. main() stops for it with
+# config.OldDeltaVError, also with --config.
 #
 # This script does not import main.py at import time. When numpy unpickles
 # a generation file, pickle imports main.py (for the iterationProblem class)
@@ -53,6 +57,7 @@ except ImportError:  # tqdm only draws a progress bar, so it is optional
 # names of the design variables and of the objectives, in the order that
 # main.py gives them to pymoo
 X_COLUMNS = ['a', 'e', 'i', 'aop', 's', 'p', 'f']
+# dV is the mean station-keeping delta v rate in km/s per year
 F_COLUMNS = ['GDoP', 'HDoP', 'dV', 'T']
 
 # The weights of the objectives, the penalty factor (theta) of the PBI
@@ -185,17 +190,17 @@ def design_limits(source_settings, results_settings=None):
     The keys are the keyword arguments of filter_designs(). The GDoP, HDoP
     and satellite limits come from the constraints section of
     source_settings (the settings of the run, see limit_settings()). The
-    dV limit is results.max_dv of results_settings (default:
+    dV limit is results.max_dv_per_year of results_settings (default:
     source_settings), which is deliberately tighter than the optimiser
-    constraint constraints.max_dv; main() passes the current settings, so
-    that the whole results section comes from one file.
+    constraint constraints.max_dv_per_year; main() passes the current
+    settings, so that the whole results section comes from one file.
     """
     if results_settings is None:
         results_settings = source_settings
     return {
         "max_gdop": source_settings.constraints.max_gdop,
         "max_hdop": source_settings.constraints.max_hdop,
-        "max_dv": results_settings.results.max_dv,
+        "max_dv_per_year": results_settings.results.max_dv_per_year,
         "max_satellites": source_settings.constraints.max_satellites,
     }
 
@@ -205,8 +210,8 @@ def design_limits(source_settings, results_settings=None):
 FROM_SETTINGS = object()
 
 
-def filter_designs(df, max_gdop=None, max_hdop=None, max_dv=None,
-                   max_satellites=FROM_SETTINGS):
+def filter_designs(df, max_gdop=None, max_hdop=None,
+                   max_dv_per_year=None, max_satellites=FROM_SETTINGS):
     """Keeps only the designs within the given limits.
 
     The limits include both ends. Designs whose simulation failed (penalty
@@ -219,13 +224,13 @@ def filter_designs(df, max_gdop=None, max_hdop=None, max_dv=None,
         max_gdop = settings.constraints.max_gdop
     if max_hdop is None:
         max_hdop = settings.constraints.max_hdop
-    if max_dv is None:
-        max_dv = settings.results.max_dv
+    if max_dv_per_year is None:
+        max_dv_per_year = settings.results.max_dv_per_year
     if max_satellites is FROM_SETTINGS:
         max_satellites = settings.constraints.max_satellites
     keep = (df['GDoP'].between(0, max_gdop)
             & df['HDoP'].between(0, max_hdop)
-            & df['dV'].between(0, max_dv))
+            & df['dV'].between(0, max_dv_per_year))
     # max_satellites None: no limit on the number of satellites
     if max_satellites is not None:
         keep &= df['T'].between(0, max_satellites)
@@ -332,11 +337,19 @@ def main(argv=None):
         help="csv file to write (default: %(default)s)")
     args = parser.parse_args(argv)
 
+    # a run stored with an older schema has the delta v in km/s for the
+    # run, not in km/s per year, so the limits of this program do not apply
+    # to it. This stops it before anything is loaded, also with --config
+    # (which does not read the stored file otherwise)
+    stored = os.path.join(args.generations_dir, config.RUN_SETTINGS_FILE)
+    if os.path.exists(stored):
+        config.check_run_dv_unit(stored)
+
     designs = load_generations(args.generations_dir, args.first, args.last)
     # the settings are read once here and passed down. The constraint
     # limits come from the settings stored with the run, unless --config
-    # gives a file; the results section (max_dv, weights, theta) comes
-    # from the current settings file
+    # gives a file; the results section (max_dv_per_year, weights, theta)
+    # comes from the current settings file
     results = build_results(designs, settings.results.weights,
                             settings.results.theta,
                             design_limits(limit_settings(

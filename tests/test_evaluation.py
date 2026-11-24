@@ -22,7 +22,7 @@ PENALTY = 1.0e6
 # the limits of settings.constraints, with coverage gaps not permitted
 LIMITS = types.SimpleNamespace(
     penalty=PENALTY, max_satellites=60, max_gdop=10.0, max_hdop=10.0,
-    max_dv=1.0, max_coverage_gap=None)
+    max_dv_per_year=1.0, max_coverage_gap=None)
 
 
 def design(s, p, a=12000.0):
@@ -187,7 +187,7 @@ def _old_evaluate(rows, x, c):
     g1 = nSats - c.max_satellites
     g2 = gdop - c.max_gdop
     g3 = hdop - c.max_hdop
-    g4 = deltav - c.max_dv
+    g4 = deltav - c.max_dv_per_year
     for g in (g2, g3, g4):
         g[~simulate] = 0.0
     return (np.column_stack([gdop, hdop, deltav, t]),
