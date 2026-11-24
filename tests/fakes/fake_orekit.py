@@ -74,9 +74,12 @@ call, so tests can assert behaviour:
 
 Hooks (attributes you may set to extend behaviour):
 
-    world.propagate_hook        None, or f(propagator, *dates) -> SpacecraftState.
+    world.propagate_hook        None, or f(propagator, date) -> SpacecraftState.
                                 Default: two-body Kepler motion of the initial
-                                orbit to the last date.
+                                orbit to the date. The hook reads the start
+                                state with propagator.getInitialState(). A
+                                state before the target date acts as a stop
+                                by an event detector.
     world.frame_transform_hook  None, or f(pv, from_frame, to_frame, date) -> pv.
                                 Default: every fake frame is identical (no rotation),
                                 so positions are returned unchanged.
@@ -98,8 +101,26 @@ Objects
     PVCoordinates(position, velocity)    getPosition(), getVelocity() (Vector3D)
     Vector3D(x, y, z)                    getX(), getY(), getZ(), getNorm(), toArray()
     NumericalPropagator(integrator)      integrator, orbit_type, initial_state, force_models,
-                                         setOrbitType, setInitialState, getInitialState,
-                                         addForceModel, getAllForceModels, propagate(*dates)
+                                         event_detectors, setOrbitType, setInitialState,
+                                         getInitialState, addForceModel, getAllForceModels,
+                                         addEventDetector, getEventDetectors,
+                                         getEphemerisGenerator(), propagate(*dates).
+                                         As in Orekit, the state reached by propagate()
+                                         becomes the new initial state.
+    getEphemerisGenerator().getGeneratedEphemeris()
+                                         the trajectory of the last propagate() call:
+                                         getMinDate(), getMaxDate(), propagate(date)
+                                         (JException outside the range; recorded
+                                         as "Ephemeris.propagate")
+    Frame.getStaticTransformTo(other, date).getRotation().getMatrix()
+                                         3x3 rotation from world.frame_transform_hook
+                                         (identity by default)
+    RadiationPressureModel(flux, spacecraft),
+    ConicallyShadowedLightFluxModel(occultedRadius, occultedBody, occultingRadius),
+    AltitudeDetector(altitude, bodyShape).withMaxCheck(interval).withThreshold(t)
+                                         .withHandler(StopOnEvent())
+    jpype.JImplements(interface), jpype.JOverride: mark a Python class as a Java
+                                         interface implementation
     ToleranceProvider.getDefaultToleranceProvider(dP).getTolerances(orbit, orbitType)
                                          returns [[dP]*6 + [0.001], [1e-9]*7]  (fake double[] rows)
 
@@ -444,6 +465,89 @@ class SolarRadiationPressure(FakeJavaObject):
         self.spacecraft = spacecraft
 
 
+class ConicallyShadowedLightFluxModel(FakeJavaObject):
+    """Orekit 13: (occultedBodyRadius, occultedBody, occultingBodyRadius)."""
+
+    def __init__(self, occultedBodyRadius, occultedBody, occultingBodyRadius):
+        for value in (occultedBodyRadius, occultingBodyRadius):
+            if not isinstance(value, (int, float)):
+                raise TypeError("No matching overloads found for "
+                                "ConicallyShadowedLightFluxModel")
+        FakeJavaObject.__init__(self, occultedBodyRadius, occultedBody,
+                                occultingBodyRadius)
+        self.occultedBodyRadius = float(occultedBodyRadius)
+        self.occultedBody = occultedBody
+        self.occultingBodyRadius = float(occultingBodyRadius)
+
+
+class RadiationPressureModel(FakeJavaObject):
+    def __init__(self, lightFluxModel, spacecraft):
+        FakeJavaObject.__init__(self, lightFluxModel, spacecraft)
+        self.lightFluxModel = lightFluxModel
+        self.spacecraft = spacecraft
+
+
+# ---------------------------------------------------------------------------
+# org.orekit.propagation.events
+# ---------------------------------------------------------------------------
+class StopOnEvent(FakeJavaObject):
+    pass
+
+
+class AltitudeDetector(FakeJavaObject):
+    """Orekit 13: (altitude, bodyShape), (maxCheck, altitude, bodyShape) or
+    (maxCheck, threshold, altitude, bodyShape). The with...() methods give a
+    copy, as in Orekit. The fake never triggers it; a propagate_hook can
+    return a state before the target date to act as a stop."""
+
+    def __init__(self, *args):
+        FakeJavaObject.__init__(self, *args)
+        if len(args) == 2:
+            altitude, bodyShape = args
+            maxCheck, threshold = 600.0, 1.0e-6
+        elif len(args) == 3:
+            maxCheck, altitude, bodyShape = args
+            threshold = 1.0e-6
+        elif len(args) == 4:
+            maxCheck, threshold, altitude, bodyShape = args
+        else:
+            raise TypeError("No matching overloads found for AltitudeDetector")
+        self.maxCheck = maxCheck
+        self.threshold = float(threshold)
+        self.altitude = float(altitude)
+        self.bodyShape = bodyShape
+        self.handler = None
+
+    def _copy(self, **changes):
+        copy = AltitudeDetector(self.altitude, self.bodyShape)
+        copy.maxCheck, copy.threshold = self.maxCheck, self.threshold
+        copy.handler = self.handler
+        for key, value in changes.items():
+            setattr(copy, key, value)
+        return copy
+
+    def withMaxCheck(self, maxCheck):
+        return self._copy(maxCheck=maxCheck)
+
+    def withThreshold(self, threshold):
+        return self._copy(threshold=float(threshold))
+
+    def withHandler(self, handler):
+        return self._copy(handler=handler)
+
+
+def jpype_JImplements(interface):
+    """Fake jpype.JImplements: marks the class with the interface name."""
+    def decorate(cls):
+        cls._fake_java_interface = interface
+        return cls
+    return decorate
+
+
+def jpype_JOverride(function):
+    return function
+
+
 # ---------------------------------------------------------------------------
 # Geometry: Vector3D, PVCoordinates, frames
 # ---------------------------------------------------------------------------
@@ -462,6 +566,9 @@ class Vector3D(object):
 
     def getNorm(self):
         return math.sqrt(self.x**2 + self.y**2 + self.z**2)
+
+    def getNormSq(self):
+        return self.x**2 + self.y**2 + self.z**2
 
     def toArray(self):
         return [self.x, self.y, self.z]
@@ -506,8 +613,39 @@ class FakeFrame(object):
     def getTransformTo(self, other, date):
         return FakeTransform(self, other, date)
 
+    def getStaticTransformTo(self, other, date):
+        _record("Frame.getStaticTransformTo", (self, other, date))
+        return FakeStaticTransform(self, other, date)
+
     def __repr__(self):
         return "FakeFrame(%r)" % self.name
+
+
+class FakeRotation(object):
+    def __init__(self, matrix):
+        self.matrix = matrix
+
+    def getMatrix(self):
+        return [list(row) for row in self.matrix]
+
+
+class FakeStaticTransform(object):
+    """The rotation part of a frame transform. The matrix is found by
+    sending the three unit vectors through world.frame_transform_hook, so a
+    hook that rotates positions gives the same rotation here."""
+
+    def __init__(self, source, target, date):
+        self.source, self.target, self.date = source, target, date
+
+    def getRotation(self):
+        columns = []
+        for unit in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
+            pv = _transform_pv(PVCoordinates(Vector3D(*unit)), self.source,
+                               self.target, self.date)
+            p = pv.getPosition()
+            columns.append((p.x, p.y, p.z))
+        return FakeRotation([[columns[j][i] for j in range(3)]
+                             for i in range(3)])
 
 
 def _transform_pv(pv, source, target, date):
@@ -788,6 +926,8 @@ class NumericalPropagator(FakeJavaObject):
         self.orbit_type = None
         self.initial_state = None
         self.force_models = []
+        self.event_detectors = []
+        self.ephemeris_generators = []
 
     @staticmethod
     def tolerances(dP, orbit, orbitType):
@@ -815,17 +955,80 @@ class NumericalPropagator(FakeJavaObject):
     def getAllForceModels(self):
         return list(self.force_models)
 
+    def addEventDetector(self, detector):
+        self.event_detectors.append(detector)
+
+    def getEventDetectors(self):
+        return list(self.event_detectors)
+
+    def getEphemerisGenerator(self):
+        generator = FakeEphemerisGenerator(self)
+        self.ephemeris_generators.append(generator)
+        return generator
+
+    def _state_at(self, date):
+        w = world()
+        if w.propagate_hook is not None:
+            return w.propagate_hook(self, date)
+        state = self.initial_state
+        dt = date.durationFrom(state.getDate())
+        return SpacecraftState(state.getOrbit().shiftedBy(dt), state.getMass())
+
     def propagate(self, *dates):
+        # as in Orekit: the propagation starts from the initial state, and
+        # the state reached becomes the new initial state, so the next call
+        # continues from it. Each ephemeris generator gets the trajectory of
+        # this call only
         w = world()
         _record("NumericalPropagator.propagate", dates)
         if w.propagate_error is not None:
             raise w.propagate_error
-        if w.propagate_hook is not None:
-            return w.propagate_hook(self, *dates)
-        target = dates[-1]
-        state = self.initial_state
-        dt = target.durationFrom(state.getDate())
-        return SpacecraftState(state.getOrbit().shiftedBy(dt), state.getMass())
+        start = self.initial_state
+        final = self._state_at(dates[-1])
+        for generator in self.ephemeris_generators:
+            generator.ephemeris = FakeEphemeris(self, start, final)
+        self.initial_state = final
+        return final
+
+
+class FakeEphemerisGenerator(object):
+    def __init__(self, propagator):
+        self.propagator = propagator
+        self.ephemeris = None
+
+    def getGeneratedEphemeris(self):
+        if self.ephemeris is None:
+            raise JException("no ephemeris generated yet")
+        return self.ephemeris
+
+
+class FakeEphemeris(object):
+    """The trajectory of one fake propagation, from the state `start` to the
+    state `final`. propagate(date) gives the state that the propagator
+    would give at that date from `start` (the same hook or Kepler motion)."""
+
+    def __init__(self, propagator, start, final):
+        self.propagator = propagator
+        self.start = start
+        self.final = final
+
+    def getMinDate(self):
+        return self.start.getDate()
+
+    def getMaxDate(self):
+        return self.final.getDate()
+
+    def propagate(self, date):
+        _record("Ephemeris.propagate", (date, ))
+        if (date.durationFrom(self.getMinDate()) < -1e-9
+                or date.durationFrom(self.getMaxDate()) > 1e-9):
+            raise JException("date %r is out of the ephemeris range" % date)
+        saved = self.propagator.initial_state
+        self.propagator.initial_state = self.start
+        try:
+            return self.propagator._state_at(date)
+        finally:
+            self.propagator.initial_state = saved
 
 
 class DormandPrince853Integrator(FakeJavaObject):
@@ -849,6 +1052,7 @@ class Constants(object):
     WGS84_EARTH_EQUATORIAL_RADIUS = 6378137.0
     WGS84_EARTH_FLATTENING = 1.0 / 298.257223563
     JPL_SSD_MOON_GM = 4.902800066e12
+    SUN_RADIUS = 6.957e8
 
 
 class FakeCelestialBody(object):
@@ -999,7 +1203,9 @@ class FakeOrekitWorld(object):
         mods = {
             "jpype": module("jpype", isJVMStarted=jpype_isJVMStarted,
                             JClass=jpype_JClass, JArray=JArray,
-                            JDouble=JDouble, JException=JException),
+                            JDouble=JDouble, JException=JException,
+                            JImplements=jpype_JImplements,
+                            JOverride=jpype_JOverride),
             "jpype.imports": module("jpype.imports"),
             "orekit_jpype": module("orekit_jpype", initVM=jpype_initVM,
                                    JArray=JArray, JDouble=JDouble),
@@ -1034,11 +1240,20 @@ class FakeOrekitWorld(object):
             "org.orekit.forces.radiation": module(
                 "org.orekit.forces.radiation",
                 SolarRadiationPressure=SolarRadiationPressure,
+                RadiationPressureModel=RadiationPressureModel,
+                ConicallyShadowedLightFluxModel=(
+                    ConicallyShadowedLightFluxModel),
                 IsotropicRadiationSingleCoefficient=(
                     IsotropicRadiationSingleCoefficient)),
             "org.orekit.propagation": module(
                 "org.orekit.propagation", SpacecraftState=SpacecraftState,
                 ToleranceProvider=ToleranceProvider),
+            "org.orekit.propagation.events": module(
+                "org.orekit.propagation.events",
+                AltitudeDetector=AltitudeDetector),
+            "org.orekit.propagation.events.handlers": module(
+                "org.orekit.propagation.events.handlers",
+                StopOnEvent=StopOnEvent),
             "org.orekit.propagation.numerical": module(
                 "org.orekit.propagation.numerical",
                 NumericalPropagator=NumericalPropagator),

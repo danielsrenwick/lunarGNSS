@@ -243,3 +243,89 @@ def test_dop_statistic_replaces_nan_with_penalty():
 def test_dop_statistic_all_nan_and_empty():
     assert dop_statistic(np.full(5, np.nan), 1.0e6) == pytest.approx(1.0e6)
     assert dop_statistic([], 1.0e6) == pytest.approx(1.0e6)
+
+
+# ---------------------------------------------------------------------------
+# dop_series and the cheap singular screen
+# ---------------------------------------------------------------------------
+def test_dop_series_equals_compute_dop_at_each_instant():
+    rng = np.random.default_rng(7)
+    pos, enu = _stations(50)
+    series = np.stack([_random_satellites(rng, 12) for _ in range(6)])
+    # one instant with a failed satellite (NaN) and one with no geometry
+    series[2, 3] = np.nan
+    minEl = np.radians(10.0)
+    g, h, n = dop.dop_series(series, pos, enu, minEl)
+    assert g.shape == h.shape == n.shape == (6, 50)
+    for k in range(6):
+        gk, hk, nk = compute_dop(series[k], pos, enu, minEl)
+        np.testing.assert_array_equal(g[k], gk)
+        np.testing.assert_array_equal(h[k], hk)
+        np.testing.assert_array_equal(n[k], nk)
+
+
+def test_dop_series_bad_stations_give_nan():
+    series = np.zeros((3, 4, 3))
+    g, h, n = dop.dop_series(series, np.zeros((5, 3)), "not vectors", 0.0)
+    assert g.shape == (3, 5)
+    assert np.all(np.isnan(g)) and np.all(np.isnan(h)) and np.all(n == 0)
+
+
+def test_screen_skips_the_svd_for_good_geometry(monkeypatch):
+    calls = []
+    original = dop._non_singular
+
+    def counting(A):
+        calls.append(len(A))
+        return original(A)
+
+    monkeypatch.setattr(dop, "_non_singular", counting)
+    rng = np.random.default_rng(3)
+    pos, enu = _stations(80)
+    g, _, _ = compute_dop(_random_satellites(rng, 40), pos, enu,
+                          np.radians(10))
+    assert np.any(np.isfinite(g))
+    assert calls == []
+
+
+def test_singular_geometry_goes_to_the_exact_test(monkeypatch):
+    calls = []
+    original = dop._non_singular
+
+    def counting(A):
+        calls.append(len(A))
+        return original(A)
+
+    monkeypatch.setattr(dop, "_non_singular", counting)
+    pos, enu = _stations(10)
+    p = 4
+    sats = _place(pos[p], enu[p], np.full(4, np.radians(30.0)),
+                  np.radians([0.0, 90.0, 180.0, 270.0]))
+    g, h, _ = compute_dop(sats, pos[p:p + 1], enu[p:p + 1], np.radians(10))
+    assert np.isnan(g[0]) and np.isnan(h[0])
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_screen_gives_the_same_result_as_the_exact_test(monkeypatch, seed):
+    # with SCREEN_LIMIT = 0 every matrix gets the exact SVD test, as before
+    rng = np.random.default_rng(seed)
+    pos, enu = _stations(80)
+    series = [_random_satellites(rng, n) for n in (4, 5, 6, 8)]
+    fast = dop.dop_series(series, pos, enu, np.radians(10))
+    monkeypatch.setattr(dop, "SCREEN_LIMIT", 0.0)
+    exact = dop.dop_series(series, pos, enu, np.radians(10))
+    for a, b in zip(fast, exact):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_condition_bound_holds():
+    # trace(M) * trace(inverse(M)) is never below the condition number of
+    # a symmetric positive definite matrix, so the screen is safe
+    rng = np.random.default_rng(11)
+    for _ in range(200):
+        H = rng.normal(size=(rng.integers(4, 12), 4))
+        M = H.T @ H
+        s = np.linalg.svd(M, compute_uv=False)
+        bound = np.trace(M) * np.trace(np.linalg.inv(M))
+        assert bound >= s[0] / s[-1] * (1 - 1e-9)

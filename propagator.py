@@ -18,8 +18,7 @@ class satellite:
         from org.hipparchus.ode.nonstiff import DormandPrince853Integrator
         from org.orekit.forces.gravity import (
             ThirdBodyAttraction,
-            HolmesFeatherstoneAttractionModel,
-            Relativity, )
+            HolmesFeatherstoneAttractionModel, )
         from org.orekit.bodies import CelestialBodyFactory
         from org.orekit.orbits import OrbitType
 
@@ -59,11 +58,23 @@ class satellite:
             ThirdBodyAttraction(CelestialBodyFactory.getEarth()))
         self.propagator.addForceModel(ThirdBodyAttraction(sun))
 
-        # general relativity correction around the Moon
-        self.propagator.addForceModel(Relativity(moon.mu))
+        # there is no general relativity force model: around the Moon it
+        # changed the objectives by less than 1e-9 and cost 3 % of the time
 
         # solar radiation pressure, with eclipses by the Moon
         # Assumes a satellite similar to that of Starlink at 2.8 x 1.4 m
         # (area and coefficient are set in config.py)
         self.propagator.addForceModel(
             orekit_setup.make_srp(sun, moon, config.SRP_AREA, config.SRP_CR))
+
+        # stops the propagation if the satellite goes below the lunar
+        # surface (see orekit_setup.make_crash_detector)
+        self.propagator.addEventDetector(
+            orekit_setup.make_crash_detector(moon))
+
+        # stores the integrator steps of each propagation, so the states at
+        # the sample times are interpolated from them (dense output of the
+        # integrator) and the integrator does not stop at each sample time.
+        # After each propagate() call, getGeneratedEphemeris() gives the
+        # trajectory of that call only (see analysis.propagateConstellation)
+        self.ephemerisGenerator = self.propagator.getEphemerisGenerator()

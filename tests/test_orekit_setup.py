@@ -1,9 +1,11 @@
 """Tests for orekit_setup.py with a fake Orekit 13 / orekit-jpype (no JVM)."""
 import importlib
+import math
 import os
 import sys
 import threading
 
+import numpy as np
 import pytest
 
 import config
@@ -324,27 +326,90 @@ def test_tolerances_use_tolerance_provider(setup, world):
 
 
 class _Moon(object):
-    """Synthetic stand-in for moon.moon with the fields make_srp needs."""
+    """Synthetic stand-in for moon.moon with the fields that make_srp and
+    make_crash_detector need."""
 
     def __init__(self):
         from org.orekit.bodies import OneAxisEllipsoid
         from fakes.fake_orekit import FakeFrame
         self.eqRadius = 1737400.0
+        self.mu = 4.9028e12
+        self.inertialFrame = FakeFrame("inertial")
         self.oneAxisEllipsoid = OneAxisEllipsoid(self.eqRadius, 0.0012,
                                                  FakeFrame("body"))
 
 
-def test_make_srp_uses_moon_ellipsoid(setup, world):
+def test_make_srp_uses_conical_shadow_of_spherical_moon(setup, world):
     from org.orekit.bodies import CelestialBodyFactory
+    from org.orekit.utils import Constants
     sun = CelestialBodyFactory.getSun()
     moon = _Moon()
     srp = setup.make_srp(sun, moon, 3.92, 1.8)
-    assert srp.sun is sun
-    assert srp.body is moon.oneAxisEllipsoid
+    assert type(srp).__name__ == "RadiationPressureModel"
+    flux = srp.lightFluxModel
+    assert type(flux).__name__ == "ConicallyShadowedLightFluxModel"
+    # the Sun is the occulted body (a disc of the solar radius), and the
+    # Moon, a sphere of its equatorial radius, is the occulting body
+    assert flux.occultedBody is sun
+    assert flux.occultedBodyRadius == Constants.SUN_RADIUS
+    assert flux.occultingBodyRadius == moon.eqRadius
     assert srp.spacecraft.crossSection == 3.92
     assert srp.spacecraft.cr == 1.8
-    # only the Orekit 13 form is tried
-    assert world.calls_to("SolarRadiationPressure.rejected") == []
+    # the old ellipsoid model is no longer used
+    assert world.instances("SolarRadiationPressure") == []
+
+
+def test_make_crash_detector(setup, world):
+    moon = _Moon()
+    detector = setup.make_crash_detector(moon)
+    assert type(detector.handler).__name__ == "StopOnEvent"
+    assert detector.altitude == 0.0
+    assert detector.threshold == setup.CRASH_THRESHOLD
+    assert detector.bodyShape.getEquatorialRadius() == moon.eqRadius
+    assert detector.bodyShape.getFlattening() == 0.0
+    assert detector.bodyShape.getBodyFrame() is moon.inertialFrame
+    # the time between checks is the time the satellite needs to reach
+    # the surface (an AdaptableInterval implemented in Python)
+    interval = detector.maxCheck
+    assert (interval._fake_java_interface ==
+            "org.orekit.propagation.events.intervals.AdaptableInterval")
+    from fakes.fake_orekit import PVCoordinates, Vector3D
+
+    class State(object):
+        def getPVCoordinates(self):
+            return PVCoordinates(Vector3D(3.0e6, 0.0, 0.0),
+                                 Vector3D(0.0, 1500.0, 0.0))
+
+    assert interval.currentInterval(State(), True) == pytest.approx(
+        setup.time_to_surface(3.0e6, 1500.0**2, moon.mu, moon.eqRadius))
+    # one class per process, made after the JVM started
+    assert type(setup.make_crash_detector(moon).maxCheck) is type(interval)
+
+
+def test_time_to_surface():
+    import orekit_setup
+    t = orekit_setup.time_to_surface
+    mu, radius = 4.9028e12, 1737400.0
+    # from rest at r, the speed at the surface comes from the energy
+    r = 3.0e6
+    vs = math.sqrt(2.0 * mu * (1.0 / radius - 1.0 / r))
+    assert t(r, 0.0, mu, radius) == pytest.approx((r - radius) / vs)
+    # the result is a lower bound on the real fall time from rest, which is
+    # longer because the satellite starts slowly
+    assert t(r, 0.0, mu, radius) < _radial_fall_time(r, radius, mu)
+    # never less than the minimum, also at and below the surface
+    assert t(radius, 1.0e6, mu, radius) == orekit_setup.CRASH_MIN_CHECK
+    assert t(radius - 10.0, 1.0e6, mu, radius) == orekit_setup.CRASH_MIN_CHECK
+    # faster satellites get shorter intervals
+    assert t(r, 2000.0**2, mu, radius) < t(r, 1000.0**2, mu, radius)
+
+
+def _radial_fall_time(r0, r1, mu, steps=200000):
+    """Time to fall from rest at r0 to r1 under two-body gravity."""
+    r = np.linspace(r1, r0, steps)
+    speed = np.sqrt(2.0 * mu * (1.0 / r - 1.0 / r0))
+    speed[-1] = speed[-2]
+    return np.trapezoid(1.0 / speed, r)
 
 
 def test_fake_srp_rejects_equatorial_radius(world):

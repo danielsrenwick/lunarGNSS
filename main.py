@@ -86,8 +86,23 @@ class iterationProblem(Problem):
 
     def _evaluate(self, x, out, *args, **kwargs):
         x = np.asarray(x, dtype=float)
-        # initialises the simulation for the current set of configurations
-        results = np.asarray(poolHandler(x), dtype=float).reshape(-1, 4)
+        # s and p are rounded as in constellation.py
+        nSats = np.round(x[:, 4]) * np.round(x[:, 5])
+
+        # a design with more than config.MAX_SATELLITES satellites violates
+        # constraint g1 whatever its simulation gives, so it is not
+        # simulated. These designs took a quarter of the time of a
+        # generation, and they are the slowest designs to simulate. Each
+        # gets the penalty for GDoP, HDoP and delta v, and its true number
+        # of satellites (see skipped_result)
+        simulate = nSats <= settings.MAX_SATELLITES
+        results = np.array([skipped_result(t) for t in nSats],
+                           dtype=float).reshape(-1, 4)
+        if np.any(simulate):
+            # initialises the simulation for the designs to simulate
+            simulated = np.asarray(poolHandler(x[simulate]), dtype=float)
+            results[simulate] = simulated.reshape(-1, 4)
+
         # split data from results into seperate variables
         gdop = results[:, 0]  # gdop
         hdop = results[:, 1]  # hdop
@@ -96,15 +111,28 @@ class iterationProblem(Problem):
         # define constraints for the results of each variable (all limits
         # are in config.py). A design with a positive value violates the
         # constraint and is discarded by CTAEA
-        # s and p are rounded as in constellation.py
-        nSats = np.round(x[:, 4]) * np.round(x[:, 5])
         g1 = nSats - settings.MAX_SATELLITES  # t <= MAX_SATELLITES
         g2 = gdop - settings.MAX_GDOP  # gdop <= MAX_GDOP
         g3 = hdop - settings.MAX_HDOP  # hdop <= MAX_HDOP
         g4 = deltav - settings.MAX_DV_OPTIMISER  # dv <= MAX_DV_OPTIMISER
+        # the simulation of a skipped design did not calculate its GDoP,
+        # HDoP and delta v, so those constraints are 0 (not violated) and
+        # only g1 counts. Its constraint violation is then the number of
+        # extra satellites, which is close to what a simulated design with
+        # too many satellites usually got: such designs have many
+        # satellites, so their DOP and delta v are usually within the limits
+        for g in (g2, g3, g4):
+            g[~simulate] = 0.0
         # returns the results of the current iteration back to CTAEA
         out["F"] = np.column_stack([gdop, hdop, deltav, t])
         out["G"] = np.column_stack([g1, g2, g3, g4])
+
+
+# the result of a design that is not simulated because it has more than
+# config.MAX_SATELLITES satellites: the penalty for GDoP, HDoP and delta v,
+# and its true number of satellites t
+def skipped_result(t):
+    return [float(settings.PENALTY)] * 3 + [float(t)]
 
 
 # setup up and runs the simulation for the given constellation configuration

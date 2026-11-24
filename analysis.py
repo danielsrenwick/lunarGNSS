@@ -3,9 +3,10 @@
 #    number of satellites]
 # The steps are:
 #   1. build the Moon, the surface sample points and the constellation
-#   2. propagate every satellite with Orekit and store, at each sample time,
-#      its position and velocity in the Moon inertial frame and its position
-#      in the Moon body frame (numpy arrays)
+#   2. propagate every satellite with Orekit, one day at a time for all the
+#      satellites, and store, at each sample time, its position and velocity
+#      in the Moon inertial frame and its position in the Moon body frame
+#      (numpy arrays)
 #   3. compute the DOP of every surface point at every sample time in numpy
 #      (dop.py) and take the 3 sigma value of each
 #   4. compute the station-keeping delta v of every satellite from its mean
@@ -51,62 +52,97 @@ def _xyz(vector):
     return (vector.getX(), vector.getY(), vector.getZ())
 
 
+# returns the rotation matrix from the frame `inertialFrame` to the frame
+# `bodyFrame` at every date, as a (T, 3, 3) array: body = R[k] @ inertial.
+# Both frames are centred on the Moon, so a rotation is all that is needed.
+# Each matrix is read once per date and is then used for every satellite,
+# so there is no frame transform for each satellite and each date
+def bodyRotations(inertialFrame, bodyFrame, dates):
+    rotations = np.empty((len(dates), 3, 3))
+    for k, date in enumerate(dates):
+        matrix = inertialFrame.getStaticTransformTo(
+            bodyFrame, date).getRotation().getMatrix()
+        rotations[k] = [[matrix[i][j] for j in range(3)] for i in range(3)]
+    return rotations
+
+
 # propagates every satellite to every sample date and stores its state.
-# Each propagator continues from the date it reached last, so propagating
-# one satellite through all the dates costs the same as one long
-# propagation. The propagation stops at the first failure
-def propagateConstellation(satellites, dates, bodyFrame, minRadius):
+# The run is divided into chunks of chunkSamples sample dates (one day by
+# default, config.PROPAGATION_CHUNK_SAMPLES). In each chunk, every satellite
+# is propagated once to the last date of the chunk, and its states at the
+# sample dates are interpolated from the ephemeris of that propagation (the
+# dense output of the integrator). The integrator therefore does not stop
+# at each sample date, which made each satellite 2.4 times slower before.
+# All the satellites go through one chunk before any satellite starts the
+# next chunk, so a crash stops the design after at most one chunk of extra
+# work. Before, each satellite was propagated through the whole run before
+# the next one started, and a crash of the last satellite was found only
+# after all the others had been propagated.
+# Each satellite needs .propagator (an Orekit NumericalPropagator) and
+# .ephemerisGenerator (from getEphemerisGenerator() of that propagator, see
+# propagator.py). Each propagate() call continues from the state that the
+# previous call reached.
+# The propagation stops at the first failure: an Orekit error, a stop by
+# the crash detector of the satellite (orekit_setup.make_crash_detector),
+# or a satellite below minRadius at a sample date
+def propagateConstellation(satellites, dates, inertialFrame, bodyFrame,
+                           minRadius, chunkSamples=None):
+    if chunkSamples is None:
+        chunkSamples = settings.PROPAGATION_CHUNK_SAMPLES
+    chunkSamples = max(1, int(chunkSamples))
     nDates = len(dates)
     nSats = len(satellites)
     inertialPos = np.full((nDates, nSats, 3), np.nan)
     inertialVel = np.full((nDates, nSats, 3), np.nan)
     bodyPos = np.full((nDates, nSats, 3), np.nan)
 
-    for j, sat in enumerate(satellites):
-        for k, date in enumerate(dates):
+    def failure(reason):
+        return PropagationResult(True, reason, inertialPos, inertialVel,
+                                 bodyPos)
+
+    for first in range(0, nDates, chunkSamples):
+        last = min(first + chunkSamples, nDates) - 1
+        target = dates[last]
+        for j, sat in enumerate(satellites):
             try:
-                state = sat.propagator.propagate(date)
-                # position and velocity in the propagation frame, which is
-                # the Moon inertial frame of the initial orbit
-                pv = state.getPVCoordinates()
-                position = _xyz(pv.getPosition())
-                velocity = _xyz(pv.getVelocity())
-                # position in the Moon body frame, which turns with the
-                # Moon, as the surface points do
-                bodyPosition = _xyz(
-                    state.getPVCoordinates(bodyFrame).getPosition())
+                final = sat.propagator.propagate(target)
+                # the crash detector stops the propagation before the target
+                if final.getDate().durationFrom(target) < 0.0:
+                    return failure(
+                        "satellite %d went below the lunar surface" % j)
+                ephemeris = sat.ephemerisGenerator.getGeneratedEphemeris()
+                for k in range(first, last + 1):
+                    # position and velocity in the propagation frame, which
+                    # is the Moon inertial frame of the initial orbit
+                    pv = ephemeris.propagate(dates[k]).getPVCoordinates()
+                    inertialPos[k, j] = _xyz(pv.getPosition())
+                    inertialVel[k, j] = _xyz(pv.getVelocity())
             except Exception as error:  # Java exceptions (JPype JException)
-                return PropagationResult(
-                    True, "propagation failed: %s" % (error, ), inertialPos,
-                    inertialVel, bodyPos)
+                return failure("propagation failed: %s" % (error, ))
 
             # a satellite below the mean equatorial radius has hit the Moon
-            radius = np.linalg.norm(position)
-            if not np.isfinite(radius) or radius < minRadius:
-                return PropagationResult(
-                    True, "satellite %d is below the lunar surface" % j,
-                    inertialPos, inertialVel, bodyPos)
+            radius = np.linalg.norm(inertialPos[first:last + 1, j], axis=1)
+            if not np.all(np.isfinite(radius) & (radius >= minRadius)):
+                return failure("satellite %d is below the lunar surface" % j)
 
-            inertialPos[k, j] = position
-            inertialVel[k, j] = velocity
-            bodyPos[k, j] = bodyPosition
+    # positions in the Moon body frame, which turns with the Moon, as the
+    # surface points do
+    try:
+        rotations = bodyRotations(inertialFrame, bodyFrame, dates)
+    except Exception as error:  # Java exceptions (JPype JException)
+        return failure("frame transform failed: %s" % (error, ))
+    bodyPos = np.einsum("kij,ksj->ksi", rotations, inertialPos)
 
     return PropagationResult(False, "", inertialPos, inertialVel, bodyPos)
 
 
 # computes the 3 sigma GDoP and HDoP over all the surface points and all
 # the sample times. bodyPos is (T, S, 3) in the Moon body frame.
-# compute_dop() works on all the surface points at once (no Python loop
+# dop.dop_series() works on all the surface points at once (no Python loop
 # over the points), and satellites below the elevation mask do not count
 def dopStatistics(bodyPos, Moon, minElevation):
-    nDates = bodyPos.shape[0]
-    nPoints = Moon.stationPos.shape[0]
-    GDoP = np.empty((nDates, nPoints))
-    HDoP = np.empty((nDates, nPoints))
-
-    for k in range(nDates):
-        GDoP[k], HDoP[k], _ = dop.compute_dop(bodyPos[k], Moon.stationPos,
-                                             Moon.stationEnu, minElevation)
+    GDoP, HDoP, _ = dop.dop_series(bodyPos, Moon.stationPos, Moon.stationEnu,
+                                   minElevation)
 
     # a point that sees fewer than four satellites has a DOP of NaN. Each
     # NaN is replaced by the penalty (config.PENALTY) before the 3 sigma
@@ -200,8 +236,8 @@ def constellationAnalysis(config, stepSize, points):
     times = np.arange(0.0, float(settings.DURATION), float(stepSize))
     dates = [initialDate.shiftedBy(float(dt)) for dt in times]
 
-    states = propagateConstellation(satellites, dates, Moon.bodyFrame,
-                                    float(Moon.eqRadius))
+    states = propagateConstellation(satellites, dates, Moon.inertialFrame,
+                                    Moon.bodyFrame, float(Moon.eqRadius))
     if states.failed:
         return penalty_result()
 

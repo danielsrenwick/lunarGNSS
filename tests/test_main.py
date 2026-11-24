@@ -153,33 +153,86 @@ def test_problem_bounds_unchanged(main):
 
 
 def test_constraints_use_config(main, monkeypatch):
-    results = [[3.0, 2.0, 0.5, 20], [12.0, 11.0, 1.5, 70],
+    # results of the three designs that are simulated (the second design
+    # has 70 satellites and is not simulated)
+    results = [[3.0, 2.0, 0.5, 20], [12.0, 11.0, 1.5, 50],
                [config.PENALTY] * 4]
-    monkeypatch.setattr(main, "poolHandler", lambda x: results)
+    seen = []
+
+    def pool_handler(x):
+        seen.append(np.array(x))
+        return results
+
+    monkeypatch.setattr(main, "poolHandler", pool_handler)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
                   [8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 5, 10, 0.5],
                   [8000.0, 0.1, 50.0, 0.0, 3.0000001, 2.9999999, 0.5]])
 
     out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
-    np.testing.assert_array_equal(out["F"], np.array(results, dtype=float))
+    # only the designs with at most MAX_SATELLITES satellites are simulated
+    assert len(seen) == 1
+    np.testing.assert_array_equal(seen[0], x[[0, 2, 3]])
+    skipped = [config.PENALTY] * 3 + [70]
+    np.testing.assert_array_equal(
+        out["F"], np.array([results[0], skipped, results[1], results[2]],
+                           dtype=float))
     G = out["G"]
-    assert G.shape == (3, 4)
+    assert G.shape == (4, 4)
     np.testing.assert_allclose(G[:, 0],
                                [20 - config.MAX_SATELLITES,
                                 70 - config.MAX_SATELLITES,
+                                50 - config.MAX_SATELLITES,
                                 9 - config.MAX_SATELLITES])
-    np.testing.assert_allclose(G[:, 1], [3.0 - config.MAX_GDOP,
+    # the skipped design: g2 to g4 were not calculated, so they are 0
+    np.testing.assert_allclose(G[:, 1], [3.0 - config.MAX_GDOP, 0.0,
                                          12.0 - config.MAX_GDOP,
                                          config.PENALTY - config.MAX_GDOP])
-    np.testing.assert_allclose(G[:, 2], [2.0 - config.MAX_HDOP,
+    np.testing.assert_allclose(G[:, 2], [2.0 - config.MAX_HDOP, 0.0,
                                          11.0 - config.MAX_HDOP,
                                          config.PENALTY - config.MAX_HDOP])
     np.testing.assert_allclose(
-        G[:, 3], [0.5 - config.MAX_DV_OPTIMISER, 1.5 - config.MAX_DV_OPTIMISER,
+        G[:, 3], [0.5 - config.MAX_DV_OPTIMISER, 0.0,
+                  1.5 - config.MAX_DV_OPTIMISER,
                   config.PENALTY - config.MAX_DV_OPTIMISER])
-    # feasible, infeasible, infeasible
+    # feasible, infeasible (only g1), infeasible, infeasible
     assert np.all(G[0] <= 0)
-    assert np.all(G[1] > 0)
+    assert G[1, 0] > 0 and np.all(G[1, 1:] == 0)
+    assert np.all(G[2, 1:] > 0)
+
+
+def test_designs_with_too_many_satellites_are_not_simulated(main,
+                                                            monkeypatch):
+    def no_pool(x):
+        raise AssertionError("no design must be simulated")
+
+    monkeypatch.setattr(main, "poolHandler", no_pool)
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 7, 10, 0.5],
+                  [8000.0, 0.1, 50.0, 0.0, 10, 10, 0.5]])
+    out = main.iterationProblem().evaluate(x, return_as_dictionary=True)
+    np.testing.assert_array_equal(out["F"][:, :3], config.PENALTY)
+    np.testing.assert_array_equal(out["F"][:, 3], [70, 100])
+    # the constraint violation is the number of extra satellites
+    np.testing.assert_array_equal(
+        out["G"], [[70 - config.MAX_SATELLITES, 0, 0, 0],
+                   [100 - config.MAX_SATELLITES, 0, 0, 0]])
+    assert main.skipped_result(70) == [config.PENALTY] * 3 + [70.0]
+
+
+def test_design_at_the_satellite_limit_is_simulated(main, monkeypatch):
+    seen = []
+
+    def pool_handler(x):
+        seen.append(np.array(x))
+        return [[3.0, 2.0, 0.5, 60]]
+
+    monkeypatch.setattr(main, "poolHandler", pool_handler)
+    x = np.array([[8000.0, 0.1, 50.0, 0.0, 6, 10, 0.5]])
+    F, G = main.iterationProblem().evaluate(x)
+    assert len(seen) == 1
+    np.testing.assert_allclose(G[0], [0.0, 3.0 - config.MAX_GDOP,
+                                      2.0 - config.MAX_HDOP,
+                                      0.5 - config.MAX_DV_OPTIMISER])
 
 
 def test_constraints_follow_changed_settings(main, monkeypatch):
@@ -188,10 +241,15 @@ def test_constraints_follow_changed_settings(main, monkeypatch):
     monkeypatch.setattr(config, "MAX_GDOP", 2.5)
     monkeypatch.setattr(config, "MAX_HDOP", 1.0)
     monkeypatch.setattr(config, "MAX_DV_OPTIMISER", 0.1)
-    monkeypatch.setattr(config, "MAX_SATELLITES", 10)
+    monkeypatch.setattr(config, "MAX_SATELLITES", 30)
     x = np.array([[8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5]])
     F, G = main.iterationProblem().evaluate(x)
-    np.testing.assert_allclose(G[0], [10.0, 0.5, 1.0, 0.4])
+    np.testing.assert_allclose(G[0], [-10.0, 0.5, 1.0, 0.4])
+
+    # with a lower limit the same design is not simulated
+    monkeypatch.setattr(config, "MAX_SATELLITES", 10)
+    F, G = main.iterationProblem().evaluate(x)
+    np.testing.assert_allclose(G[0], [10.0, 0.0, 0.0, 0.0])
 
 
 # ---------------------------------------------------------------------------
@@ -391,9 +449,27 @@ def test_completed_generations_follows_pymoo_06_n_gen(main):
     assert main.completed_generations(run) == 120
 
 
+def count_skipped(main, monkeypatch):
+    """Counts the designs that main does not simulate (too many satellites)."""
+    skipped = []
+    original = main.skipped_result
+
+    def wrapper(t):
+        skipped.append(t)
+        return original(t)
+
+    monkeypatch.setattr(main, "skipped_result", wrapper)
+    return skipped
+
+
+def skipped_designs(skipped):
+    return sum(1 for t in skipped if t > config.MAX_SATELLITES)
+
+
 def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
     fn, calls = fake_results()
     monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    skipped = count_skipped(main, monkeypatch)
     target = tmp_path / "does" / "not" / "exist"
 
     run = main.main(["--generations-dir", str(target), "--cpus", "2"])
@@ -404,11 +480,14 @@ def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
     ]
     assert main.completed_generations(run) == 2
     assert run.n_gen == 3
-    # every design of both generations was simulated through the pool
-    assert len(calls) == 2 * run.pop_size
+    # every design of both generations with at most MAX_SATELLITES
+    # satellites was simulated through the pool, and only those
+    assert len(calls) + skipped_designs(skipped) == 2 * run.pop_size
+    assert skipped_designs(skipped) > 0
     # the repair rounded s and p before the simulation
     for design, _, _ in calls:
         assert design[4] == round(design[4]) and design[5] == round(design[5])
+        assert design[4] * design[5] <= config.MAX_SATELLITES
     pools = [pool for c in main._test_contexts for pool in c.pools]
     assert len(pools) == 1 and pools[0].processes == 2
     # the pool is stopped at the end of the run
@@ -443,6 +522,7 @@ def test_main_existing_dir_is_kept(main, monkeypatch, tmp_path):
 def test_main_resume(main, monkeypatch, tmp_path):
     fn, calls = fake_results()
     monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    skipped = count_skipped(main, monkeypatch)
 
     run = main.new_run()
     run.max_gen = 4
@@ -451,6 +531,7 @@ def test_main_resume(main, monkeypatch, tmp_path):
     path = main.save_generation(run, str(tmp_path))
     assert os.path.basename(path) == "evolution_2.npy"
     del calls[:]
+    del skipped[:]
 
     out = tmp_path / "resumed"
     resumed = main.main(["--resume", path, "--generations-dir", str(out)])
@@ -458,7 +539,7 @@ def test_main_resume(main, monkeypatch, tmp_path):
     assert sorted(os.listdir(str(out))) == [
         "evolution_3.npy", "evolution_4.npy"
     ]
-    assert len(calls) == 2 * run.pop_size
+    assert len(calls) + skipped_designs(skipped) == 2 * run.pop_size
 
 
 def write_pymoo04_file(path, monkeypatch):
@@ -743,11 +824,13 @@ def test_real_pymoo_run_save_load_and_resume(real_main, tmp_path):
 
     evaluated = real_main._test_evaluated
     # the first population has 200 designs; each later one has the 200
-    # offspring of the generation
+    # offspring of the generation. Only the designs with at most
+    # MAX_SATELLITES satellites go to the simulation
     assert len(evaluated) == 3
-    assert all(len(X) == 200 for X in evaluated)
+    assert all(0 < len(X) < 200 for X in evaluated)
     for X in evaluated:
         _check_population(problem, X)
+        assert np.all(X[:, 4] * X[:, 5] <= config.MAX_SATELLITES)
     for X in (run.pop.get("X"), run.da.get("X")):
         _check_population(problem, X)
     # the integer variables take more than one value

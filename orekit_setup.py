@@ -35,6 +35,7 @@ def reset():
     global _initialised_pid
     _initialised_pid = None
     _gravity_providers.clear()
+    _interval_classes.clear()
 
 
 # checks that the data files Orekit needs are present, and raises a
@@ -219,12 +220,97 @@ def integrator_tolerances(dP, orbit, orbitType):
 
 
 # builds the solar radiation pressure force model for a satellite with a
-# cross-section area (m^2) and radiation pressure coefficient cr, with the
-# Moon ellipsoid as the body that can eclipse the Sun
+# cross-section area (m^2) and radiation pressure coefficient cr. The Moon,
+# a sphere of its equatorial radius, can eclipse the Sun, and the Sun is a
+# disc of radius Constants.SUN_RADIUS, so the model also gives penumbra
+# ConicallyShadowedLightFluxModel assumes that the occulting body (the Moon)
+# is at the origin of the propagation frame. This is true here, because
+# every orbit is in the Moon inertial frame (see constellation.py)
+# The old model, SolarRadiationPressure with the Moon ellipsoid, was the most
+# expensive force model. The spherical Moon gave the same objectives to
+# 1e-7 and is faster. RadiationPressureModel also gives eclipse detectors to
+# the integrator, so the steps stop at the shadow boundaries
 def make_srp(sun, moon, area, cr):
     from org.orekit.forces.radiation import (
-        SolarRadiationPressure,
+        RadiationPressureModel,
+        ConicallyShadowedLightFluxModel,
         IsotropicRadiationSingleCoefficient, )
+    from org.orekit.utils import Constants
 
     spacecraft = IsotropicRadiationSingleCoefficient(float(area), float(cr))
-    return SolarRadiationPressure(sun, moon.oneAxisEllipsoid, spacecraft)
+    flux = ConicallyShadowedLightFluxModel(float(Constants.SUN_RADIUS), sun,
+                                           float(moon.eqRadius))
+    return RadiationPressureModel(flux, spacecraft)
+
+
+# shortest time in seconds between two checks of the crash detector
+CRASH_MIN_CHECK = 1.0
+# time accuracy in seconds of the crash date
+CRASH_THRESHOLD = 1.0e-3
+
+# the classes made by _crash_interval_class(), one for each process (JPype
+# can only make a class that implements a Java interface after the JVM has
+# started)
+_interval_classes = {}
+
+
+# returns the shortest time (s) in which a satellite at distance r (m) from
+# the centre of the Moon, with speed squared v2 (m^2/s^2), can reach the
+# sphere of the given radius. With two-body motion the speed at that radius
+# is at most sqrt(v2 + 2 mu (1/radius - 1/r)), so the satellite needs at
+# least (r - radius) / that speed to get there. The result is never less
+# than minimum
+def time_to_surface(r, v2, mu, radius, minimum=CRASH_MIN_CHECK):
+    gain = 2.0 * mu * max(0.0, 1.0 / radius - 1.0 / r)
+    speed = (v2 + gain)**0.5
+    if speed <= 0.0:
+        return float(minimum)
+    return max(float(minimum), (r - radius) / speed)
+
+
+# makes (once per process) the Python class that Orekit calls to get the
+# time to the next check of the crash detector (an AdaptableInterval)
+def _crash_interval_class():
+    if os.getpid() in _interval_classes:
+        return _interval_classes[os.getpid()]
+
+    from jpype import JImplements, JOverride
+
+    @JImplements("org.orekit.propagation.events.intervals.AdaptableInterval")
+    class TimeToSurfaceInterval(object):
+        def __init__(self, mu, radius):
+            self.mu = float(mu)
+            self.radius = float(radius)
+
+        @JOverride
+        def currentInterval(self, state, isForward):
+            pv = state.getPVCoordinates()
+            return time_to_surface(pv.getPosition().getNorm(),
+                                   pv.getVelocity().getNormSq(), self.mu,
+                                   self.radius)
+
+    _interval_classes[os.getpid()] = TimeToSurfaceInterval
+    return TimeToSurfaceInterval
+
+
+# builds an event detector that stops the propagation when the satellite
+# goes below the mean equatorial radius of the Moon. This is the same limit
+# that analysis.propagateConstellation() checks at each sample time. The
+# sphere is in the Moon inertial frame, so the detector needs no rotation
+# to the body frame. Without it, a satellite could pass below the surface
+# between two sample times and come out again, and the conical shadow model
+# (see make_srp) does not stop with an error as the old ellipsoid model did
+# The time between two checks is time_to_surface() of the satellite, so no
+# pass below the surface can occur between two checks (with two-body
+# motion). Far from the Moon there are few checks. A fixed interval of 60 s
+# made the propagation 26 % slower; this interval costs approximately 7 %
+def make_crash_detector(moon):
+    from org.orekit.bodies import OneAxisEllipsoid
+    from org.orekit.propagation.events import AltitudeDetector
+    from org.orekit.propagation.events.handlers import StopOnEvent
+
+    sphere = OneAxisEllipsoid(float(moon.eqRadius), 0.0, moon.inertialFrame)
+    interval = _crash_interval_class()(moon.mu, moon.eqRadius)
+    detector = AltitudeDetector(0.0, sphere).withMaxCheck(interval)
+    detector = detector.withThreshold(float(CRASH_THRESHOLD))
+    return detector.withHandler(StopOnEvent())

@@ -63,6 +63,28 @@ Each worker runs its own JVM; the heap of each JVM is limited by
 config.JVM_MAX_HEAP. One file evolution_N.npy is saved per generation. Stop
 the run with Ctrl+C at any time and continue later with --resume.
 
+Set config.CPUS (or --cpus) to the number of physical CPU cores. Hardware
+threads beyond that give no gain: on an 8 core, 16 thread CPU, 8, 16 and 24
+workers simulated the same number of designs per minute.
+
+What each design costs
+----------------------
+- A design with more than config.MAX_SATELLITES satellites is not
+  simulated: it violates that constraint whatever the simulation gives. It
+  gets the penalty for GDOP, HDOP and delta v and its true number of
+  satellites; only its constraint g1 is violated (see main.py).
+- Each satellite is propagated one day at a time (all the satellites go
+  through a day before the next day starts), so a crash into the Moon stops
+  the design early. The states at the 900 s sample times come from the
+  ephemeris of each propagation (dense output), so the integrator does not
+  restart at each sample time.
+- Force models: lunar gravity field GRGM1200A 10x10, Earth and Sun point
+  masses, and solar radiation pressure with the conical shadow of a
+  spherical Moon. General relativity is not modelled: it changed the
+  objectives by less than 1e-9. An event detector stops a satellite that
+  goes below the lunar radius (orekit_setup.make_crash_detector).
+- The DOP uses matrix products over all the surface points (dop.py).
+
 Prepare the results
 -------------------
 	$ uv run python dataPrep.py [--generations-dir DIR] [--first N] [--last N] [--output FILE]

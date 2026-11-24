@@ -13,6 +13,11 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 # ---------------------------------------------------------------------------
 # time in seconds between DOP samples (the integrator chooses its own steps)
 STEP_SIZE = 900.0
+# number of sample times in each propagation chunk: all the satellites are
+# propagated through one chunk before the next chunk starts, so that a crash
+# stops the design early (see analysis.propagateConstellation). 96 samples
+# of 900 s are one day. The integrator restarts only once for each chunk
+PROPAGATION_CHUNK_SAMPLES = 96
 # duration of each simulation in seconds (14 days)
 DURATION = 86400.0 * 14
 # start date of each simulation (UTC): year, month, day, hour, minute, second
@@ -76,8 +81,11 @@ MAX_DV_REPORT = 0.1  # km/s
 # ---------------------------------------------------------------------------
 # Parallel processing and output
 # ---------------------------------------------------------------------------
-# number of worker processes; each worker runs its own JVM
-CPUS = 24
+# number of worker processes; each worker runs its own JVM. Use the number
+# of physical CPU cores: on an 8 core, 16 thread CPU, 8, 16 and 24 workers
+# simulated the same number of designs per minute, because the second
+# thread of each core gives no gain for this work
+CPUS = 8
 # number of designs each worker simulates before it is replaced; None reuses
 # workers for the whole run (the JVM heap limit below bounds memory)
 MAX_TASKS_PER_CHILD = None

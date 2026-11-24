@@ -100,9 +100,10 @@ def test_force_models(world):
 
     models = sat.propagator.force_models
     kinds = [type(m).__name__ for m in models]
+    # no Relativity: it changed the objectives by less than 1e-9
     assert kinds == [
         "HolmesFeatherstoneAttractionModel", "ThirdBodyAttraction",
-        "ThirdBodyAttraction", "Relativity", "SolarRadiationPressure"
+        "ThirdBodyAttraction", "RadiationPressureModel"
     ]
 
     gravity = models[0]
@@ -111,14 +112,55 @@ def test_force_models(world):
 
     assert models[1].body is CelestialBodyFactory.getEarth()
     assert models[2].body is CelestialBodyFactory.getSun()
-    assert models[3].gm == Moon.mu
 
-    # Orekit 13 takes the Moon ellipsoid as the body that eclipses the Sun
-    srp = models[4]
-    assert srp.sun is CelestialBodyFactory.getSun()
-    assert srp.body is Moon.oneAxisEllipsoid
+    # conical shadow of the spherical Moon (equatorial radius) on the Sun
+    srp = models[3]
+    flux = srp.lightFluxModel
+    assert type(flux).__name__ == "ConicallyShadowedLightFluxModel"
+    assert flux.occultedBody is CelestialBodyFactory.getSun()
+    assert flux.occultingBodyRadius == Moon.eqRadius
     assert srp.spacecraft.crossSection == config.SRP_AREA
     assert srp.spacecraft.cr == config.SRP_CR
+
+
+def test_crash_detector_stops_at_the_lunar_radius(world):
+    import orekit_setup
+    from propagator import satellite
+    Moon = _moon()
+    sat = satellite(_orbit(Moon), Moon, 250.0, object())
+    detector, = sat.propagator.event_detectors
+    assert type(detector).__name__ == "AltitudeDetector"
+    assert type(detector.handler).__name__ == "StopOnEvent"
+    assert detector.altitude == 0.0
+    assert detector.maxCheck.mu == Moon.mu
+    assert detector.maxCheck.radius == Moon.eqRadius
+    # a sphere of the equatorial radius in the inertial frame: the same
+    # limit as the check at the sample times in analysis.py
+    sphere = detector.bodyShape
+    assert sphere.getEquatorialRadius() == Moon.eqRadius
+    assert sphere.getFlattening() == 0.0
+    assert sphere.getBodyFrame() is Moon.inertialFrame
+
+
+def test_ephemeris_generator_gives_each_propagation(world):
+    from propagator import satellite
+    Moon = _moon()
+    orbit = _orbit(Moon, e=0.0)
+    sat = satellite(orbit, Moon, 250.0, object())
+    assert sat.propagator.ephemeris_generators == [sat.ephemerisGenerator]
+    start = orbit.getDate()
+    sat.propagator.propagate(start.shiftedBy(3600.0))
+    ephemeris = sat.ephemerisGenerator.getGeneratedEphemeris()
+    assert ephemeris.getMinDate().durationFrom(start) == 0.0
+    assert ephemeris.getMaxDate().durationFrom(start) == 3600.0
+    # the next propagation continues from the state reached
+    sat.propagator.propagate(start.shiftedBy(7200.0))
+    ephemeris = sat.ephemerisGenerator.getGeneratedEphemeris()
+    assert ephemeris.getMinDate().durationFrom(start) == 3600.0
+    state = ephemeris.propagate(start.shiftedBy(5400.0))
+    expected = orbit.shiftedBy(5400.0).getPVCoordinates().getPosition()
+    assert state.getPVCoordinates().getPosition().getX() == pytest.approx(
+        expected.getX(), abs=1e-3)
 
 
 def test_shared_provider_is_not_reloaded(world):
