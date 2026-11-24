@@ -436,3 +436,71 @@ def test_import_does_not_start_jvm():
             " for m in sys.modules))")
     output = subprocess.check_output([sys.executable, "-c", code], cwd=repo)
     assert output.strip() == b"False"
+
+
+@pytest.fixture
+def data_files(monkeypatch, tmp_path):
+    """Synthetic data files and a short simulation, without a fake Orekit."""
+    archive = tmp_path / "orekit-data.zip"
+    archive.write_bytes(b"synthetic")
+    gravity = tmp_path / "gravity"
+    gravity.mkdir()
+    (gravity / "grgm1200a_deg10.gfc").write_text("synthetic\n")
+    monkeypatch.setattr(config, "OREKIT_DATA", str(archive))
+    monkeypatch.setattr(config, "GRAVITY_DATA_DIR", str(gravity))
+    monkeypatch.setattr(config, "DURATION", 6 * 3600.0)
+
+
+def test_orekit_13_state_has_no_element_getters(monkeypatch, data_files):
+    # the fake of Orekit 13 has no SpacecraftState.getA(), as the real one
+    install_fake_orekit(monkeypatch, version=13, backends=("jpype", ))
+    from org.orekit.propagation import SpacecraftState as State13
+    assert not hasattr(State13, "getA")
+    assert hasattr(SpacecraftState, "getA")
+
+
+@pytest.mark.parametrize("version, backends", [(13, ("jpype", )),
+                                               (13, ("jcc", )),
+                                               (12, ("jpype", ))])
+def test_same_result_on_orekit_13_and_jpype(monkeypatch, data_files, version,
+                                           backends):
+    # the semi-major axis is read with getOrbit().getA(), which exists in
+    # Orekit 10 to 13, so a design gives the same result with each version
+    # and each wrapper
+    install_fake_orekit(monkeypatch)
+    reference = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+
+    w = install_fake_orekit(monkeypatch, version=version, backends=backends)
+    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+    assert result == reference
+    assert result[3] == N_SATS
+    assert all(math.isfinite(v) for v in result)
+    assert result[0] < config.PENALTY
+    if "jpype" in backends:
+        assert len(w.calls_to("orekit_jpype.initVM")) == 1
+        assert w.calls_to("orekit.initVM") == []
+
+
+def test_semi_major_axis_read_from_orbit(world, monkeypatch):
+    # every initial state is asked for its orbit; SpacecraftState.getA()
+    # (removed in Orekit 13) is never called
+    calls = []
+    original = SpacecraftState.getA
+
+    def getA(self):
+        calls.append(self)
+        return original(self)
+
+    monkeypatch.setattr(SpacecraftState, "getA", getA)
+    result = analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+    assert calls == []
+    assert result[3] == N_SATS
+
+
+def test_jvm_started_once_with_jpype(monkeypatch, data_files):
+    w = install_fake_orekit(monkeypatch, version=13, backends=("jpype", ))
+    analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+    analysis.constellationAnalysis(DESIGN, STEP, POINTS)
+    calls = w.calls_to("orekit_jpype.initVM")
+    assert len(calls) == 1
+    assert calls[0].kwargs == {"vmargs": "-Xmx%s" % config.JVM_MAX_HEAP}

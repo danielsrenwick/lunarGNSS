@@ -2,3 +2,6 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# uv project environment (made by "uv sync"; uv.lock is kept in git)
+.venv/

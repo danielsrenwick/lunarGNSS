@@ -20,23 +20,71 @@ old and new runs.
 
 Install
 -------
+There are two ways to install the software: with uv (the primary way) or
+with conda (the alternative). Use only one of them.
+
+A. With uv (pyproject.toml and uv.lock)
+1. Install uv (https://docs.astral.sh/uv/).
+2. From the repository folder, make the environment:
+	$ uv sync
+   This makes the folder .venv/ with Python 3.9 (.python-version) and the
+   exact versions in uv.lock. If Python 3.9 is not installed, uv downloads
+   it. "uv sync" also installs pytest (dependency group "dev").
+3. Put "uv run" before each command (see below), or activate .venv/.
+
+This route uses orekit-jpype (Orekit 13, through JPype) from PyPI, because
+the JCC "orekit" package (Orekit 10.3) is only on conda-forge. With
+Python 3.9 on x86_64 (Linux, macOS, Windows) or on macOS arm64, uv also
+installs jdk4py, a Java runtime, so you do not have to install Java.
+pyproject.toml allows only Python 3.8 and 3.9, because pymoo 0.4.2.2 and
+scipy 1.6.3 have no builds for Python 3.10+.
+On Python 3.8 (for example "uv sync --python 3.8") and on Linux aarch64,
+uv does not install jdk4py: set JAVA_HOME to a Java 11+ runtime that has
+the module jdk.zipfs (each full JDK has it). The last jdk4py for Python 3.8
+(17.0.3) has no jdk.zipfs, which JPype needs, so orekit_setup.py does not
+use that runtime even if it is installed.
+After a change to the dependencies in pyproject.toml, run "uv lock" and
+"uv sync" again and commit uv.lock.
+
+For the notebook results/resultsPlotting.ipynb (optional):
+	$ uv sync --group notebook
+	$ uv run --group notebook jupyter notebook results/resultsPlotting.ipynb
+
+B. With conda (environment.yml)
+This route uses the JCC orekit package (Orekit 10.3) from conda-forge.
 1. Install conda (Miniforge or Anaconda).
 2. Create and activate the environment from environment.yml:
 	$ conda env create -f environment.yml
 	$ conda activate lunarGNSS
+3. Use the commands below without "uv run".
 
-The versions are pinned, because the code uses the pymoo 0.4 API and the
-Orekit 10 API:
-	python=3.8, orekit=10.3 (conda-forge), numpy=1.21, scipy=1.6.3,
-	pandas=1.3, tqdm, pytest, and pymoo==0.4.2.2 (pip)
-Do NOT run "pip install -U pymoo" (pymoo 0.5+ has a different API) and do
-not update orekit to 12+ (PositionAngle was renamed).
+Versions
+The versions are pinned, because the code uses the pymoo 0.4 API:
+	conda: python=3.8, orekit=10.3 (conda-forge), numpy=1.21, scipy=1.6.3,
+	       pandas=1.3, tqdm, pytest, and pymoo==0.4.2.2 (pip)
+	uv:    the same numpy, scipy, pandas and pymoo versions, with
+	       orekit-jpype 13 instead of orekit 10.3 (see uv.lock)
+Do NOT run "pip install -U pymoo" (pymoo 0.5+ has a different API).
+The code works with the JCC Orekit 10.3 package and with orekit-jpype
+(Orekit 13). orekit_setup.py hides the API differences between them (for
+example PositionAngle, which Orekit 12 renamed to PositionAngleType). Do
+not update the JCC orekit package of the conda route to a different
+version; that version was not tested.
 
 Notes:
 - On Linux, PyPI has only the source package of pymoo 0.4.2.2 (wheels exist
-  for macOS x86_64 and Windows). pip builds it; if its compiled modules
-  cannot be built, pymoo prints "Compilation Failed" and installs its pure
-  Python code, which gives the same results more slowly.
+  for macOS x86_64 and Windows). uv and pip build it, which needs a C++
+  compiler. pyproject.toml gives numpy to this build
+  ([tool.uv.extra-build-dependencies]). If its compiled modules cannot be
+  built, pymoo prints "Compilation Failed" and installs its pure Python
+  code, which gives the same results more slowly. To check:
+	$ uv run python -c "from pymoo.util.function_loader import is_compiled; print(is_compiled())"
+- The uv route has wheels for all its packages except pymoo (see above) on
+  Linux x86_64, macOS x86_64 and Windows x86_64. On Apple Silicon, scipy
+  1.6.3 and pandas 1.3 have no arm64 wheels, so use an x86_64 Python under
+  Rosetta. On Linux aarch64, jdk4py and jpype1 have no wheels: uv does not
+  install jdk4py there (set JAVA_HOME, see above) and builds jpype1 from its
+  source package, which needs a C++ compiler. This platform was not tested.
 - conda-forge has no orekit 10.3 build for Apple Silicon (osx-arm64). Use the
   Intel build under Rosetta:
 	$ CONDA_SUBDIR=osx-64 conda env create -f environment.yml
@@ -44,7 +92,8 @@ Notes:
 Run the optimisation
 --------------------
 From the repository folder:
-	$ python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
+	$ uv run python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
+(conda route: python main.py ...)
 
 	--resume FILE          continue from a saved generation file
 	                       (for example generations/evolution_120.npy)
@@ -58,7 +107,8 @@ the run with Ctrl+C at any time and continue later with --resume.
 
 Prepare the results
 -------------------
-	$ python dataPrep.py [--generations-dir DIR] [--first N] [--last N] [--output FILE]
+	$ uv run python dataPrep.py [--generations-dir DIR] [--first N] [--last N] [--output FILE]
+(conda route: python dataPrep.py ...)
 
 This loads generations N = 6 (default) up to the last saved one, keeps the
 designs within the limits in config.py (MAX_GDOP, MAX_HDOP, MAX_DV_REPORT,
@@ -96,9 +146,11 @@ data/grgm1200a_deg10.gfc
 Tests
 -----
 From the repository folder:
-	$ pytest
+	$ uv run pytest
+(conda route: pytest)
 The tests use fakes for Orekit and pymoo (tests/fakes/) and synthetic data,
 so they do not need a JVM. The tests that check the real data files of the
 repository (for example data/grgm1200a_deg10.gfc) are not part of the
 default run. To run them:
-	$ pytest -m shipped_data
+	$ uv run pytest -m shipped_data
+The pytest settings are in pyproject.toml ([tool.pytest.ini_options]).

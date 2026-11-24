@@ -1,5 +1,8 @@
 """A fake of the JCC "orekit" package (Orekit + Hipparchus + the JVM) for tests.
 
+It can also fake the PyPI package orekit-jpype (modules orekit_jpype,
+orekit_jpype.pyhelpers, jpype, jpype.imports and jdk4py), see "backends".
+
 The fake puts plain Python modules into sys.modules under the names that the
 real JCC package uses (orekit, orekit.pyhelpers, java.io, org.orekit.data,
 ...), so production code that does "from org.orekit.bodies import
@@ -30,8 +33,30 @@ version selects the API differences that the production code handles:
               SolarRadiationPressure(sun, equatorialRadius: float, spacecraft)
     12        only org.orekit.orbits.PositionAngleType exists;
               SolarRadiationPressure(sun, ellipsoid: OneAxisEllipsoid, spacecraft)
+    13        as 12, and also: SpacecraftState has no getA(), getE(), getI(),
+              getMu() or getKeplerianPeriod() (use getOrbit()); the module
+              org.orekit.propagation has ToleranceProvider
+              (NumericalPropagator.tolerances() still exists, deprecated)
 A constructor called with the wrong argument types raises
 orekit.InvalidArgsError, as JCC does.
+
+backends selects which Python wrappers of Orekit are "installed":
+    ("jcc",)            default: the JCC modules orekit, orekit.pyhelpers
+    ("jpype",)          orekit_jpype, orekit_jpype.pyhelpers, jpype,
+                        jpype.imports and jdk4py (no jdk4py if the
+                        argument jdk4py=False is given)
+    ("jcc", "jpype")    both
+    ()                  neither
+A wrapper that is not installed is blocked: its modules are set to None in
+sys.modules, so "import orekit" (or "import orekit_jpype") raises ImportError
+even if the real package is installed in the test interpreter. With the
+jpype backend, install_fake_orekit() also saves JAVA_HOME and removes it
+(monkeypatch restores it after the test), because orekit_setup sets it.
+
+    world = install_fake_orekit(monkeypatch, version=13, backends=("jpype",))
+    ...
+    assert world.calls_to("orekit_jpype.initVM")[0].kwargs == {
+        "vmargs": "-Xmx2048m"}
 
 The world object (FakeOrekitWorld)
 ----------------------------------
@@ -56,6 +81,16 @@ call, so tests can assert behaviour:
     world.version               the API version that was installed
     world.has_jarray            set to False before use to remove
                                 orekit.JArray_double (see install_fake_orekit)
+    world.backends              the wrappers installed, e.g. ("jcc",)
+    world.jvm_started           True after orekit_jpype.initVM() (jpype.isJVMStarted())
+    world.jpype_attached        idents of the threads attached to the fake JPype JVM;
+                                orekit_jpype.initVM() attaches the calling thread
+    world.java_home_at_start    JAVA_HOME when orekit_jpype.initVM() started the JVM
+    world.jdk4py_home           the fake jdk4py.JAVA_HOME
+    jpype calls are recorded as "orekit_jpype.initVM",
+    "orekit_jpype.pyhelpers.setup_orekit_curdir", "Thread.attachAsDaemon",
+    "JArray.create", "ToleranceProvider.getTolerances"; Thread.attachAsDaemon()
+    also counts in world.attach_count
 
 Hooks (attributes you may set to extend behaviour):
 
@@ -80,6 +115,8 @@ Objects
                                          getPVCoordinates([frame]), shiftedBy(dt), getDate(), getFrame()
     SpacecraftState(orbit[, mass])       getA(), getE(), getI(), getOrbit(), getMass(),
                                          getDate(), getFrame(), getPVCoordinates([frame])
+                                         (version 13: SpacecraftState13, which has no
+                                         getA(), getE(), getI(), getMu(), getKeplerianPeriod())
     PVCoordinates(position, velocity)    getPosition(), getVelocity() (Vector3D)
     Vector3D(x, y, z)                    getX(), getY(), getZ(), getNorm(), toArray()
     NumericalPropagator(integrator)      integrator, orbit_type, initial_state, force_models,
@@ -170,6 +207,110 @@ def setup_orekit_curdir(filename="orekit-data.zip"):
         crawler = DirectoryCrawler(datafile)
     manager.clearProviders()
     manager.addProvider(crawler)
+
+
+# ---------------------------------------------------------------------------
+# orekit-jpype / JPype / jdk4py
+# ---------------------------------------------------------------------------
+def jpype_initVM(vmargs=None, additional_classpaths=None, jvmpath=None):
+    """Stands in for orekit_jpype.initVM(); the same keyword arguments."""
+    import os
+    import threading
+    w = world()
+    kwargs = {}
+    if vmargs is not None:
+        kwargs["vmargs"] = vmargs
+    if additional_classpaths is not None:
+        kwargs["additional_classpaths"] = additional_classpaths
+    if jvmpath is not None:
+        kwargs["jvmpath"] = jvmpath
+    _record("orekit_jpype.initVM", (), kwargs)
+    if not w.jvm_started:
+        # as the real one: options only count when the JVM starts, and the
+        # thread that starts the JVM is attached to it
+        w.jvm_started = True
+        w.java_home_at_start = os.environ.get("JAVA_HOME")
+        w.jvm_options = [a.strip() for a in (vmargs or "").split(",")
+                         if a.strip()]
+        w.jpype_attached.add(threading.current_thread().ident)
+
+
+def jpype_isJVMStarted():
+    return world().jvm_started
+
+
+class FakeJavaThread(object):
+    """Stands in for java.lang.Thread with the JPype customisations."""
+
+    @staticmethod
+    def isAttached():
+        import threading
+        w = world()
+        return (w.jvm_started and
+                threading.current_thread().ident in w.jpype_attached)
+
+    @staticmethod
+    def attachAsDaemon():
+        import threading
+        w = world()
+        if not w.jvm_started:
+            raise RuntimeError("JVM is not running")
+        w.attach_count += 1
+        w.jpype_attached.add(threading.current_thread().ident)
+        _record("Thread.attachAsDaemon")
+
+
+def jpype_JClass(name):
+    if name == "java.lang.Thread":
+        return FakeJavaThread
+    raise TypeError("fake JPype has no class %r" % name)
+
+
+class JDouble(float):
+    """Stands in for jpype.JDouble (the Java type double)."""
+
+
+class JArray(list):
+    """Stands in for jpype.JArray.
+
+    JArray(JDouble) returns the type double[]; calling that type with a
+    sequence makes a Java array (here a list). isinstance(x, JArray) is True
+    for every fake Java array, as in JPype.
+    """
+    component = None
+
+    def __new__(cls, *args):
+        if cls is JArray:
+            # JArray(component) -> the array type
+            component = args[0]
+            return type("JArray_%s" % component.__name__, (JArray, ),
+                        {"component": component})
+        return list.__new__(cls)
+
+    def __init__(self, values=()):
+        list.__init__(self, (float(v) for v in values))
+        _record("JArray.create", (values, ), None, self)
+
+
+def jpype_setup_orekit_curdir(filename="orekit-data.zip",
+                              from_pip_library=False):
+    """Same steps as orekit_jpype.pyhelpers.setup_orekit_curdir() (13.1)."""
+    import os
+    _record("orekit_jpype.pyhelpers.setup_orekit_curdir", (filename, ),
+            {"from_pip_library": from_pip_library})
+    if from_pip_library:
+        # the real one would load the "orekitdata" pip package instead
+        world().loaded_pip_orekitdata = True
+        return
+    manager = DataContext.getDefault().getDataProvidersManager()
+    manager.clearProviders()
+    if not os.path.exists(filename):
+        raise FileNotFoundError(filename)
+    datafile = File(filename)
+    if os.path.isdir(filename):
+        manager.addProvider(DirectoryCrawler(datafile))
+    else:
+        manager.addProvider(ZipJarCrawler(datafile))
 
 
 # ---------------------------------------------------------------------------
@@ -646,7 +787,9 @@ class KeplerianOrbit(FakeJavaObject):
 # ---------------------------------------------------------------------------
 # org.orekit.propagation, org.orekit.propagation.numerical, hipparchus
 # ---------------------------------------------------------------------------
-class SpacecraftState(FakeJavaObject):
+class _SpacecraftStateBase(FakeJavaObject):
+    """The methods of SpacecraftState in every Orekit version."""
+
     def __init__(self, orbit, mass=1000.0):
         FakeJavaObject.__init__(self, orbit, mass)
         self.orbit = orbit
@@ -658,6 +801,30 @@ class SpacecraftState(FakeJavaObject):
     def getMass(self):
         return self.mass
 
+    def getDate(self):
+        return self.orbit.getDate()
+
+    def getFrame(self):
+        return self.orbit.getFrame()
+
+    def getPVCoordinates(self, frame=None):
+        return self.orbit.getPVCoordinates(frame)
+
+    def getPosition(self, frame=None):
+        return self.getPVCoordinates(frame).getPosition()
+
+
+class SpacecraftState13(_SpacecraftStateBase):
+    """SpacecraftState of Orekit 13: no orbital element getters."""
+
+
+# recorded under the same name as the Orekit 10 to 12 class
+SpacecraftState13.__name__ = "SpacecraftState"
+
+
+class SpacecraftState(_SpacecraftStateBase):
+    """SpacecraftState of Orekit 10 to 12, with orbital element getters."""
+
     def getA(self):
         return self.orbit.getA()
 
@@ -667,20 +834,36 @@ class SpacecraftState(FakeJavaObject):
     def getI(self):
         return self.orbit.getI()
 
-    def getDate(self):
-        return self.orbit.getDate()
-
-    def getFrame(self):
-        return self.orbit.getFrame()
-
     def getMu(self):
         return self.orbit.getMu()
 
     def getKeplerianPeriod(self):
         return self.orbit.getKeplerianPeriod()
 
-    def getPVCoordinates(self, frame=None):
-        return self.orbit.getPVCoordinates(frame)
+
+def _state_class():
+    """The SpacecraftState class of the installed version."""
+    return world().modules["org.orekit.propagation"].SpacecraftState
+
+
+class FakeToleranceProvider(object):
+    def __init__(self, dP):
+        self.dP = float(dP)
+
+    def getTolerances(self, orbit, orbitType, *rest):
+        # the same values as the fake NumericalPropagator.tolerances()
+        result = [[self.dP] * 6 + [0.001], [1.0e-9] * 7]
+        _record("ToleranceProvider.getTolerances",
+                (self.dP, orbit, orbitType) + rest, None, result)
+        return result
+
+
+class ToleranceProvider(object):
+    """org.orekit.propagation.ToleranceProvider (Orekit 13 only)."""
+
+    @staticmethod
+    def getDefaultToleranceProvider(dP):
+        return FakeToleranceProvider(dP)
 
 
 class NumericalPropagator(FakeJavaObject):
@@ -726,7 +909,7 @@ class NumericalPropagator(FakeJavaObject):
         target = dates[-1]
         state = self.initial_state
         dt = target.durationFrom(state.getDate())
-        return SpacecraftState(state.getOrbit().shiftedBy(dt), state.getMass())
+        return _state_class()(state.getOrbit().shiftedBy(dt), state.getMass())
 
 
 class DormandPrince853Integrator(FakeJavaObject):
@@ -838,8 +1021,20 @@ class OneAxisEllipsoid(FakeJavaObject):
 # The world and installation
 # ---------------------------------------------------------------------------
 class FakeOrekitWorld(object):
-    def __init__(self, version=10):
+    def __init__(self, version=10, backends=("jcc", ), jdk4py=True):
         self.version = int(version)
+        self.backends = tuple(backends)
+        unknown = set(self.backends) - {"jcc", "jpype"}
+        if unknown:
+            raise ValueError("unknown fake backends: %r" % sorted(unknown))
+        self.has_jdk4py = bool(jdk4py)
+        # fake JPype state
+        self.jvm_started = False
+        self.jvm_options = []
+        self.jpype_attached = set()
+        self.java_home_at_start = None
+        self.jdk4py_home = "/fake/jdk4py/java-runtime"
+        self.loaded_pip_orekitdata = False
         self.calls = []
         self._instances = {}
         self.env = None
@@ -899,13 +1094,35 @@ class FakeOrekitWorld(object):
         else:
             orbits["PositionAngle"] = PositionAngle
 
-        mods = {
-            "orekit": module("orekit", initVM=initVM, getVMEnv=getVMEnv,
-                             JArray_double=JArray_double,
-                             InvalidArgsError=InvalidArgsError,
-                             JavaError=JavaError),
-            "orekit.pyhelpers": module(
-                "orekit.pyhelpers", setup_orekit_curdir=setup_orekit_curdir),
+        propagation = {"SpacecraftState": SpacecraftState}
+        if self.version >= 13:
+            propagation = {"SpacecraftState": SpacecraftState13,
+                           "ToleranceProvider": ToleranceProvider}
+
+        mods = {}
+        if "jcc" in self.backends:
+            mods["orekit"] = module("orekit", initVM=initVM,
+                                    getVMEnv=getVMEnv,
+                                    JArray_double=JArray_double,
+                                    InvalidArgsError=InvalidArgsError,
+                                    JavaError=JavaError)
+            mods["orekit.pyhelpers"] = module(
+                "orekit.pyhelpers", setup_orekit_curdir=setup_orekit_curdir)
+        if "jpype" in self.backends:
+            mods["jpype"] = module("jpype", isJVMStarted=jpype_isJVMStarted,
+                                   JClass=jpype_JClass, JArray=JArray,
+                                   JDouble=JDouble, JException=JavaError)
+            mods["jpype.imports"] = module("jpype.imports")
+            mods["orekit_jpype"] = module("orekit_jpype",
+                                          initVM=jpype_initVM,
+                                          JArray=JArray, JDouble=JDouble)
+            mods["orekit_jpype.pyhelpers"] = module(
+                "orekit_jpype.pyhelpers",
+                setup_orekit_curdir=jpype_setup_orekit_curdir)
+            if self.has_jdk4py:
+                mods["jdk4py"] = module("jdk4py", JAVA_HOME=self.jdk4py_home)
+
+        mods.update({
             "java": module("java"),
             "java.io": module("java.io", File=File),
             "java.util": module("java.util", Arrays=Arrays),
@@ -932,7 +1149,7 @@ class FakeOrekitWorld(object):
                 IsotropicRadiationSingleCoefficient=(
                     IsotropicRadiationSingleCoefficient)),
             "org.orekit.propagation": module("org.orekit.propagation",
-                                             SpacecraftState=SpacecraftState),
+                                             **propagation),
             "org.orekit.propagation.numerical": module(
                 "org.orekit.propagation.numerical",
                 NumericalPropagator=NumericalPropagator),
@@ -964,7 +1181,7 @@ class FakeOrekitWorld(object):
             "org.hipparchus.geometry.euclidean.threed": module(
                 "org.hipparchus.geometry.euclidean.threed",
                 Vector3D=Vector3D),
-        }
+        })
 
         # links each module to its parent, so "import org.orekit.data" and
         # then "org.orekit.data.DataContext" also work
@@ -980,6 +1197,18 @@ class FakeOrekitWorld(object):
         if hasattr(self.modules["orekit"], "JArray_double"):
             delattr(self.modules["orekit"], "JArray_double")
 
+    def blocked_modules(self):
+        """Names of the wrapper modules that must fail to import."""
+        names = []
+        if "jcc" not in self.backends:
+            names += ["orekit", "orekit.pyhelpers"]
+        if "jpype" not in self.backends:
+            names += ["orekit_jpype", "orekit_jpype.pyhelpers", "jpype",
+                      "jpype.imports"]
+        if "jpype" not in self.backends or not self.has_jdk4py:
+            names += ["jdk4py"]
+        return names
+
 
 def _reset_orekit_setup():
     module = sys.modules.get("orekit_setup")
@@ -987,34 +1216,54 @@ def _reset_orekit_setup():
         module.reset()
 
 
-def install_fake_orekit(monkeypatch, version=10):
+def install_fake_orekit(monkeypatch, version=10, backends=("jcc", ),
+                        jdk4py=True):
     """Installs a new fake Orekit for one pytest test and returns its world."""
-    w = FakeOrekitWorld(version)
+    w = FakeOrekitWorld(version, backends, jdk4py)
     this_module = sys.modules[__name__]
     monkeypatch.setattr(this_module, "CURRENT_WORLD", w)
     for name, mod in w.modules.items():
         monkeypatch.setitem(sys.modules, name, mod)
+    for name in w.blocked_modules():
+        monkeypatch.setitem(sys.modules, name, None)
+    if "jpype" in w.backends:
+        # orekit_setup sets JAVA_HOME for jdk4py: setenv() first makes
+        # monkeypatch remember the value to restore, then it is removed
+        monkeypatch.setenv("JAVA_HOME", "unset")
+        monkeypatch.delenv("JAVA_HOME")
     _reset_orekit_setup()
     return w
 
 
 @contextlib.contextmanager
-def fake_orekit(version=10):
+def fake_orekit(version=10, backends=("jcc", ), jdk4py=True):
     """Context manager form of install_fake_orekit() (no pytest needed)."""
+    import os
     global CURRENT_WORLD
-    w = FakeOrekitWorld(version)
+    w = FakeOrekitWorld(version, backends, jdk4py)
     saved_world = CURRENT_WORLD
-    saved_modules = {name: sys.modules.get(name) for name in w.modules}
+    names = list(w.modules) + w.blocked_modules()
+    missing = object()
+    saved_modules = {name: sys.modules.get(name, missing) for name in names}
+    saved_java_home = os.environ.get("JAVA_HOME")
     CURRENT_WORLD = w
     sys.modules.update(w.modules)
+    for name in w.blocked_modules():
+        sys.modules[name] = None
+    if "jpype" in w.backends:
+        os.environ.pop("JAVA_HOME", None)
     _reset_orekit_setup()
     try:
         yield w
     finally:
         for name, mod in saved_modules.items():
-            if mod is None:
+            if mod is missing:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = mod
+        if saved_java_home is None:
+            os.environ.pop("JAVA_HOME", None)
+        else:
+            os.environ["JAVA_HOME"] = saved_java_home
         CURRENT_WORLD = saved_world
         _reset_orekit_setup()

@@ -177,3 +177,56 @@ def test_propagate_through_fake(world):
     assert p1.getX() == pytest.approx(p0.getX(), abs=1e-3)
     assert p1.getY() == pytest.approx(p0.getY(), abs=1e-3)
     assert p1.getZ() == pytest.approx(p0.getZ(), abs=1e-3)
+
+
+def _data_files(monkeypatch, tmp_path):
+    archive = tmp_path / "orekit-data.zip"
+    archive.write_bytes(b"synthetic")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "grgm1200a_deg10.gfc").write_text("synthetic\n")
+    monkeypatch.setattr(config, "OREKIT_DATA", str(archive))
+    monkeypatch.setattr(config, "GRAVITY_DATA_DIR", str(tmp_path / "data"))
+
+
+def _orbit13(Moon):
+    from org.orekit.orbits import KeplerianOrbit, PositionAngleType
+    from org.orekit.time import AbsoluteDate, TimeScalesFactory
+    return KeplerianOrbit(8.0e6, 0.0, 0.5, 0.0, 0.0, 0.0,
+                          PositionAngleType.MEAN, Moon.inertialFrame,
+                          AbsoluteDate(2021, 1, 1, 0, 0, 0.0,
+                                       TimeScalesFactory.getUTC()), Moon.mu)
+
+
+def test_orekit_13_tolerances_from_tolerance_provider(monkeypatch, tmp_path):
+    # NumericalPropagator.tolerances() is deprecated in Orekit 13: the
+    # default ToleranceProvider gives the tolerances instead
+    _data_files(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "POSITION_TOLERANCE", 5.0)
+    w = install_fake_orekit(monkeypatch, version=13)
+    from propagator import satellite
+    from org.orekit.orbits import OrbitType
+    Moon = _moon()
+    orbit = _orbit13(Moon)
+    sat = satellite(orbit, Moon, 250.0, object())
+
+    assert w.calls_to("NumericalPropagator.tolerances") == []
+    tol = w.calls_to("ToleranceProvider.getTolerances")
+    assert len(tol) == 1
+    assert tol[0].args == (5.0, orbit, OrbitType.CARTESIAN)
+    expected_abs, expected_rel = tol[0].result
+    assert list(sat.integrator.absTol) == expected_abs
+    assert list(sat.integrator.relTol) == expected_rel
+
+
+def test_jpype_tolerance_rows_are_java_arrays(monkeypatch, tmp_path):
+    # with orekit-jpype the rows reach the integrator as Java double[]
+    _data_files(monkeypatch, tmp_path)
+    install_fake_orekit(monkeypatch, version=13, backends=("jpype", ))
+    import jpype
+    from propagator import satellite
+    Moon = _moon()
+    sat = satellite(_orbit13(Moon), Moon, 250.0, object())
+    for row in (sat.integrator.absTol, sat.integrator.relTol):
+        assert isinstance(row, jpype.JArray)
+        assert row.component is jpype.JDouble
+    assert sat.initialState.getOrbit().getA() == 8.0e6

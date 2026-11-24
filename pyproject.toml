@@ -1,0 +1,87 @@
+# Project settings for the lunar GNSS constellation optimiser.
+#
+# uv manages the packages of this project:
+#   uv sync                    makes .venv/ with the locked versions (uv.lock)
+#   uv run python main.py      runs the optimisation in that environment
+#   uv run pytest              runs the tests
+# See the README for the other commands and for the conda route
+# (environment.yml), which uses the JCC Orekit 10.3 package instead.
+#
+# This is a flat folder of scripts, not an installable package, so uv only
+# installs the dependencies ([tool.uv] package = false).
+#
+# The versions are pinned because the code uses APIs that later versions
+# removed or renamed:
+#   - pymoo 0.4.x API (pymoo.model, pymoo.factory); pymoo 0.5+ moved these.
+#     pymoo 0.4.2.2 has no build for Python 3.10+, which limits the Python
+#     versions to 3.8 and 3.9
+#   - scipy 1.6.3, because of a bug in pymoo 0.4.2.2 with later scipy
+#   - numpy 1.21 and pandas 1.3, the versions that were tested (the same as
+#     in environment.yml). scipy 1.6.3 does not work with numpy 2
+# The JCC "orekit" package (Orekit 10.3) is only on conda-forge, so this
+# route uses orekit-jpype (Orekit 13) from PyPI. jdk4py installs a Java
+# runtime, so no separate Java installation is needed, but only where
+# jdk4py 21+ has a build (see the comment at the dependency).
+
+[project]
+name = "lunargnss"
+version = "0.1.0"
+description = "Optimises Walker constellations around the Moon for navigation (GDOP, HDOP, station-keeping delta v) with Orekit and pymoo"
+readme = { file = "README", content-type = "text/plain" }
+requires-python = ">=3.8,<3.10"
+dependencies = [
+    # Orekit 13 through JPype; the code also works with the JCC Orekit 10.3
+    # package of the conda route
+    "orekit-jpype>=13.1,<14",
+    # a Java runtime for JPype (orekit_setup.py sets JAVA_HOME to it). This
+    # is not the extra orekit-jpype[jdk4py], because that extra gives
+    # jdk4py 17.0.3 on Python 3.8, and its runtime has no jdk.zipfs module,
+    # which JPype needs ("Unable to find filesystem for jar"). jdk4py 21+
+    # needs Python 3.9, and it has builds only for x86_64 (Linux, macOS and
+    # Windows, where the name is AMD64) and for macOS arm64, with no source
+    # package. Elsewhere (Python 3.8, Linux aarch64) set JAVA_HOME to a
+    # Java 11+ runtime that has jdk.zipfs (a full JDK has it)
+    "jdk4py>=21; python_version >= '3.9' and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or sys_platform == 'darwin')",
+    "numpy==1.21.*",
+    "scipy==1.6.3",
+    "pandas==1.3.*",
+    "tqdm",
+    # also installs matplotlib, autograd and cma==2.7
+    "pymoo==0.4.2.2",
+]
+
+[dependency-groups]
+# installed by "uv sync" and "uv run" by default
+dev = [
+    "pytest",
+]
+# for results/resultsPlotting.ipynb (matplotlib comes with pymoo):
+#   uv sync --group notebook
+#   uv run --group notebook jupyter notebook results/resultsPlotting.ipynb
+notebook = [
+    "jupyter",
+]
+
+[tool.uv]
+# a folder of scripts, not a package: install the dependencies only
+package = false
+
+# PyPI has no Linux wheel of pymoo 0.4.2.2, so uv builds it from the source
+# package. Its compiled modules (fast non-dominated sorting and so on) need
+# numpy when they are built, but the source package does not say so. Without
+# numpy, pymoo prints "Compilation Failed" and installs only its pure Python
+# code, which gives the same results more slowly. match-runtime builds them
+# with the same numpy as the one that is installed (1.21)
+# A C++ compiler is also needed; without one pymoo falls back in the same way
+[tool.uv.extra-build-dependencies]
+pymoo = [{ requirement = "numpy", match-runtime = true }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# the default run uses only synthetic data. The tests marked shipped_data
+# check the real data files in the repository (for example the lunar gravity
+# field in data/); run them with:  uv run pytest -m shipped_data
+markers = [
+    "shipped_data: checks a real data file of the repository (not synthetic data)",
+]
+addopts = "-m \"not shipped_data\""

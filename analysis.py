@@ -211,8 +211,12 @@ def constellationAnalysis(config, stepSize, points):
 
     # station-keeping delta v of each satellite. The averaging period is
     # the Keplerian period of the initial orbit of each satellite
-    initialA = np.array([sat.initialState.getA() for sat in satellites],
-                        dtype=float)
+    # The semi-major axis is read from the orbit of the state:
+    # SpacecraftState.getA() was removed in Orekit 13, but
+    # SpacecraftState.getOrbit().getA() works in Orekit 10 to 13
+    initialA = np.array(
+        [sat.initialState.getOrbit().getA() for sat in satellites],
+        dtype=float)
     periods = 2.0 * np.pi * np.sqrt(initialA**3 / Moon.mu)
     dvs = stationKeepingDv(times, states.inertialPos, states.inertialVel,
                            periods, Moon.mu)
