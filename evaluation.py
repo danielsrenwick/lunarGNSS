@@ -230,7 +230,14 @@ def legacy_values(result, penalty):
 # gaps are permitted (max_coverage_gap is not None)
 def constraint_count(limits):
     return (3 + (limits.max_satellites is not None)
+            + (limits.max_apoapsis is not None)
             + (limits.max_coverage_gap is not None))
+
+
+# the apoapsis radius a (1 + e) of each design x (N, 7), in km (a is in km)
+def apoapsis_radius(x):
+    x = np.atleast_2d(np.asarray(x, dtype=float))
+    return x[:, 0] * (1.0 + x[:, 1])
 
 
 # the GDoP or HDoP objective of a measured design when coverage gaps are
@@ -263,6 +270,13 @@ def _covered_objective(stats, penalty):
 # With max_satellites None, there is no first column t - max_satellites:
 # a design with any number of satellites can be feasible. The number of
 # satellites is still the objective t, so CTAEA prefers fewer satellites.
+#
+# With max_apoapsis a radius in km, a column apoapsis / max_apoapsis - 1
+# follows the delta v column (before the gap column). It comes from x
+# only: the design is simulated all the same. Above about half of the Hill
+# sphere of the Moon (about 60,000 km), the pull of the Earth makes most
+# orbits fail or escape. The column is a fraction, so that its size is
+# comparable with the other constraints of a measured design.
 #
 # With max_coverage_gap a fraction (coverage gaps permitted):
 #   F   the GDoP and HDoP of a measured design are mean + 3 std over the
@@ -306,6 +320,8 @@ def encode(results, x, limits):
     columns.append(gdop - limits.max_gdop)
     columns.append(hdop - limits.max_hdop)
     columns.append(deltav - limits.max_dv_per_year)
+    if limits.max_apoapsis is not None:
+        columns.append(apoapsis_radius(x) / limits.max_apoapsis - 1.0)
     F = np.column_stack([gdop, hdop, deltav, t])
     if gapLimit is None:
         G = np.column_stack(columns)

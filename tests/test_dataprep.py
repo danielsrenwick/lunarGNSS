@@ -513,6 +513,7 @@ def test_design_limits_from_settings():
         "max_hdop": s.constraints.max_hdop,
         "max_dv_per_year": s.results.max_dv_per_year,
         "max_satellites": s.constraints.max_satellites,
+        "max_apoapsis": s.constraints.max_apoapsis,
     }
 
 
@@ -536,10 +537,11 @@ def test_filter_designs_takes_the_limits(monkeypatch):
     }
     df = frame([design(f, x=[a, 0, 0, 0, 3, 3, 0]) for a, f in rows.items()])
     kept = dataPrep.filter_designs(df, max_gdop=2.0, max_hdop=1.0,
-                                   max_dv_per_year=0.1, max_satellites=10)
+                                   max_dv_per_year=0.1, max_satellites=10,
+                                   max_apoapsis=None)
     assert list(kept['a']) == [1.0]
     limits = {"max_gdop": 2.0, "max_hdop": 1.0, "max_dv_per_year": 0.1,
-              "max_satellites": 10}
+              "max_satellites": 10, "max_apoapsis": None}
     results = dataPrep.build_results(df, [0.25] * 4, 5.0, limits)
     assert list(results['a']) == [1.0]
 
@@ -707,3 +709,18 @@ def test_filter_without_a_satellite_limit_keeps_large_designs(monkeypatch):
     kept = dataPrep.filter_designs(df, max_gdop=10.0, max_hdop=10.0,
                                    max_dv_per_year=0.1)
     assert sorted(kept['T']) == [24.0]
+
+
+def test_filter_with_an_apoapsis_limit(monkeypatch):
+    # a (1 + e): 24000, 30000 (on the limit, kept) and 31500 km
+    df = frame([design([3.0, 1.5, 0.02, 24.0], x=[20000.0, 0.2, 0, 0, 3, 3, 0]),
+                design([3.0, 1.5, 0.02, 24.0], x=[20000.0, 0.5, 0, 0, 3, 3, 0]),
+                design([3.0, 1.5, 0.02, 24.0], x=[21000.0, 0.5, 0, 0, 3, 3, 0])])
+    limits = dict(max_gdop=10.0, max_hdop=10.0, max_dv_per_year=0.1,
+                  max_satellites=None)
+    kept = dataPrep.filter_designs(df, max_apoapsis=30000.0, **limits)
+    assert sorted(kept['a']) == [20000.0, 20000.0]
+    assert len(dataPrep.filter_designs(df, max_apoapsis=None, **limits)) == 3
+    # without the argument, the limit comes from the settings
+    monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 25000.0)
+    assert len(dataPrep.filter_designs(df, **limits)) == 1

@@ -17,6 +17,7 @@
   "satellite.mass": "250.0",
   "constraints.penalty": "1000000.0",
   "constraints.max_satellites": "60",
+  "constraints.max_apoapsis": "None",
   "constraints.max_gdop": "10.0",
   "constraints.max_hdop": "10.0",
   "constraints.max_dv_per_year": "1.0",

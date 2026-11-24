@@ -101,6 +101,15 @@ What each design costs
   g1 = satellites - max_satellites, but it has its real GDOP, HDOP and
   delta v. A large design is the slowest to simulate, so the workers get
   the designs with the most satellites first (main.simulation_order).
+- constraints.max_apoapsis (default 30000.0 km) limits the apoapsis radius
+  a * (1 + e) with the constraint a * (1 + e) / max_apoapsis - 1. The
+  Hill sphere of the Moon has a radius of about 60,000 km. Above about
+  half of it, the pull of the Earth makes most orbits fail or escape: in a
+  run of 200 designs, no design below 25,000 km failed, 2 of 40 from
+  25,000 to 35,000 km failed, and 64 of 102 above 35,000 km failed. A
+  design above the limit is simulated all the same (no special case), so
+  CTAEA sees its real values. null removes the limit, as in the original
+  problem.
 - The simulated time of each design is simulation.duration, in seconds
   (14 days = 1209600.0; for 28 days, about one sidereal month, use
   2419200.0). The DOP sample times are 0, step_size, ... below duration,
@@ -210,13 +219,12 @@ in another folder (--generations-dir), the stored settings are written
 there too, with optimiser.generations_dir set to the new folder. A run
 from before the settings were stored has no settings.yaml: main.py then
 gives a warning and uses the current settings. A resumed run must have the
-same number of constraints as the settings give (3, plus 1 if
-constraints.max_satellites is a number, plus 1 if
-constraints.max_coverage_gap is a fraction); if not, main.py stops before it simulates
-a design.
+same number of constraints as the settings give (3, plus 1 for each of
+constraints.max_satellites, max_apoapsis and max_coverage_gap that is
+not null); if not, main.py stops before it simulates a design.
 
 dataPrep.py takes the constraint limits (constraints.max_gdop, max_hdop,
-max_satellites) from the settings.yaml of the generations folder, so that
+max_satellites, max_apoapsis) from the settings.yaml of the generations folder, so that
 they are the limits of the run. --config FILE gives the limits of that
 file instead. The results section (max_dv_per_year, weights, theta)
 always comes from the current settings file.
@@ -227,8 +235,9 @@ Prepare the results
 
 This loads generations N = results.first_generation (6) up to the last saved
 one, keeps the designs within the constraint limits of the run
-(constraints.max_gdop, constraints.max_hdop, constraints.max_satellites
-if it is not null, from settings.yaml in the generations folder, else from the settings file;
+(constraints.max_gdop, constraints.max_hdop, and
+constraints.max_satellites and max_apoapsis if they are not null, from
+settings.yaml in the generations folder, else from the settings file;
 see above) and within results.max_dv_per_year, removes duplicates,
 normalises the objectives once over all the kept designs and adds the PBI
 decomposition value "Decomp" with results.weights and results.theta

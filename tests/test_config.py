@@ -650,3 +650,27 @@ def test_satellite_limit_must_be_a_positive_whole_number(tmp_path, value):
     data["constraints"]["max_satellites"] = value
     with pytest.raises(ValidationError, match="max_satellites"):
         config.read_settings(write(tmp_path, data))
+
+
+# ---------------------------------------------------------------------------
+# constraints.max_apoapsis
+# ---------------------------------------------------------------------------
+def test_apoapsis_limit_is_optional(tmp_path):
+    data = copy.deepcopy(default_data())
+    assert config.read_settings(
+        write(tmp_path, data)).constraints.max_apoapsis == 30000.0
+    data["constraints"]["max_apoapsis"] = None
+    assert config.read_settings(
+        write(tmp_path, data)).constraints.max_apoapsis is None
+    # a stored settings file of a run without the key has no limit
+    del data["constraints"]["max_apoapsis"]
+    assert config.read_settings(
+        write(tmp_path, data)).constraints.max_apoapsis is None
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, 1737.4, "far"])
+def test_apoapsis_limit_must_be_above_the_moon(tmp_path, value):
+    data = copy.deepcopy(default_data())
+    data["constraints"]["max_apoapsis"] = value
+    with pytest.raises(ValidationError, match="max_apoapsis"):
+        config.read_settings(write(tmp_path, data))

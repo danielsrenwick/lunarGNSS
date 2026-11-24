@@ -26,13 +26,14 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.dirname(os.path.abspath(__file__))
 
 
-# Most tests here check the problem with the satellite limit of the earlier
-# runs (constraint g1 = satellites - 60). The tests of a problem without
-# the limit (max_satellites None, the default in config.yaml) set it to
-# None themselves.
+# Most tests here check the problem of the earlier runs: the satellite
+# limit of 60 (constraint g1 = satellites - 60) and no apoapsis limit. The
+# tests of the problem with the defaults of config.yaml (max_satellites
+# None, max_apoapsis 30000) set them themselves.
 @pytest.fixture(autouse=True)
 def _satellite_limit_60(monkeypatch):
     monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
+    monkeypatch.setattr(config.settings.constraints, "max_apoapsis", None)
 
 
 class FakePool(object):
@@ -1237,8 +1238,10 @@ def test_parse_args_tells_which_options_were_given(main):
 
 
 def test_new_run_stores_its_settings(main, monkeypatch, tmp_path):
-    # main() reads config.yaml, which has no satellite limit
+    # main() reads config.yaml, which has no satellite limit and an
+    # apoapsis limit of 30000 km
     monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+    monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
     recording_results(main, monkeypatch)
     target = tmp_path / "run"
     main.main(["--generations-dir", str(target), "--cpus", "2"])
@@ -1283,8 +1286,10 @@ def remove_generations(folder):
 
 def test_new_run_in_a_folder_of_the_same_settings(main, monkeypatch,
                                                   tmp_path):
-    # main() reads config.yaml, which has no satellite limit
+    # main() reads config.yaml, which has no satellite limit and an
+    # apoapsis limit of 30000 km
     monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+    monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
     # a folder with the same settings and no saved generation (a run that
     # stopped in its first generation) can take a new run
     recording_results(main, monkeypatch)
@@ -1619,3 +1624,29 @@ def test_resume_with_another_satellite_limit_is_refused(main, monkeypatch):
                              "started with 4"):
         problem.evaluate(np.array([[8000.0, 0.1, 50.0, 0.0, 3, 3, 0.5]]),
                          return_as_dictionary=True)
+
+
+# ---------------------------------------------------------------------------
+# constraints.max_apoapsis (30000 km in config.yaml)
+# ---------------------------------------------------------------------------
+def test_problem_with_the_default_constraints(main, monkeypatch):
+    # the defaults of config.yaml: no satellite limit, apoapsis 30000 km.
+    # A design above the limit is simulated all the same
+    c = config.settings.constraints
+    monkeypatch.setattr(c, "max_satellites", None)
+    monkeypatch.setattr(c, "max_apoapsis", 30000.0)
+    problem = main.iterationProblem()
+    assert problem.n_ieq_constr == 4
+    seen = []
+
+    def pool(x):
+        seen.append(len(x))
+        return [ok(2.0, 1.0, 0.05, 9), ok(2.0, 1.0, 0.05, 9)]
+    monkeypatch.setattr(main, "poolHandler", pool)
+    x = np.array([[20000.0, 0.25, 50.0, 0.0, 3, 3, 0.5],    # 25000 km
+                  [40000.0, 0.5, 50.0, 0.0, 3, 3, 0.5]])    # 60000 km
+    out = problem.evaluate(x, return_as_dictionary=True)
+    assert seen == [2]
+    assert out["G"].shape == (2, 4)
+    np.testing.assert_allclose(out["G"][:, 3], [25000 / 30000 - 1, 1.0])
+    assert (out["G"][0] <= 0).all() and out["G"][1, 3] > 0

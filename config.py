@@ -241,6 +241,11 @@ class Constraints(_Section):
     # constraint g5 = gap fraction - max_coverage_gap is added (see
     # evaluation.encode)
     max_coverage_gap: Optional[Annotated[float, Field(ge=0, lt=1)]] = None
+    # None: no limit on the apoapsis. A radius in km: constraint
+    # a (1 + e) / max_apoapsis - 1, after the delta v constraint (see
+    # evaluation.encode). The design is simulated all the same. It must be
+    # above the radius of the Moon (1737.4 km)
+    max_apoapsis: Optional[Annotated[float, Field(gt=1737.4)]] = None
 
 
 # the range [lower, upper] of one design variable

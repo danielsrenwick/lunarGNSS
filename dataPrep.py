@@ -205,6 +205,7 @@ def design_limits(source_settings, results_settings=None):
         "max_hdop": source_settings.constraints.max_hdop,
         "max_dv_per_year": results_settings.results.max_dv_per_year,
         "max_satellites": source_settings.constraints.max_satellites,
+        "max_apoapsis": source_settings.constraints.max_apoapsis,
     }
 
 
@@ -214,14 +215,16 @@ FROM_SETTINGS = object()
 
 
 def filter_designs(df, max_gdop=None, max_hdop=None,
-                   max_dv_per_year=None, max_satellites=FROM_SETTINGS):
+                   max_dv_per_year=None, max_satellites=FROM_SETTINGS,
+                   max_apoapsis=FROM_SETTINGS):
     """Keeps only the designs within the given limits.
 
     The limits include both ends. Designs whose simulation failed (penalty
     values or NaN) are removed here. The callers get the limits from
     design_limits(); each limit that is None is read from the settings file
-    here, for old callers only. For max_satellites, None means no limit,
-    and only the default FROM_SETTINGS reads the settings file.
+    here, for old callers only. For max_satellites and max_apoapsis
+    (a (1 + e) in km), None means no limit, and only the default
+    FROM_SETTINGS reads the settings file.
     """
     if max_gdop is None:
         max_gdop = settings.constraints.max_gdop
@@ -237,6 +240,10 @@ def filter_designs(df, max_gdop=None, max_hdop=None,
     # max_satellites None: no limit on the number of satellites
     if max_satellites is not None:
         keep &= df['T'].between(0, max_satellites)
+    if max_apoapsis is FROM_SETTINGS:
+        max_apoapsis = settings.constraints.max_apoapsis
+    if max_apoapsis is not None:
+        keep &= (df['a'] * (1.0 + df['e'])) <= max_apoapsis
     return df[keep]
 
 

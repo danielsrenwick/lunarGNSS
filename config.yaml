@@ -152,6 +152,17 @@ constraints:
   #     different problem: a run must keep the same setting (--resume uses
   #     the settings stored with the run)
   max_coverage_gap: null
+  # largest apoapsis radius a * (1 + e) of a feasible design, in km.
+  #   null: no limit (the original problem).
+  #   a radius, for example 30000.0: constraint
+  #     a * (1 + e) / max_apoapsis - 1, after the delta v constraint. The
+  #     design is simulated all the same. The Hill sphere of the Moon has a
+  #     radius of about 60,000 km; above about half of it, the pull of the
+  #     Earth makes most orbits fail or escape. In a run of 200 designs, no
+  #     design below 25,000 km failed, 2 of 40 from 25,000 to 35,000 km
+  #     failed, and 64 of 102 above 35,000 km failed. 30,000 km is half of
+  #     the Hill sphere
+  max_apoapsis: 30000.0
 
 # ---------------------------------------------------------------------------
 # Optimiser (CTAEA, pymoo 0.6)

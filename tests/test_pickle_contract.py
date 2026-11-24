@@ -25,6 +25,7 @@ from fakes.eval_results import rows_to_results
 def _satellite_limit_60(monkeypatch):
     import config
     monkeypatch.setattr(config.settings.constraints, "max_satellites", 60)
+    monkeypatch.setattr(config.settings.constraints, "max_apoapsis", None)
 
 
 @pytest.fixture
@@ -115,6 +116,24 @@ def test_problem_without_a_satellite_limit_runs_saves_and_loads(
     path = main_module.save_generation(run, str(tmp_path))
     loaded = main_module.load_run(path)
     assert loaded.problem.n_ieq_constr == 3
+    loaded.next()
+    assert main_module.completed_generations(loaded) == 2
+
+
+def test_problem_with_the_default_constraints_runs_saves_and_loads(
+        main_module, monkeypatch, tmp_path):
+    # the defaults of config.yaml (no satellite limit, apoapsis 30000 km):
+    # 4 constraints, and real pymoo runs, saves, loads and continues
+    import config
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", None)
+    monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
+    run = main_module.new_run()
+    assert run.problem.n_ieq_constr == 4
+    run.next()
+    assert run.pop.get("G").shape == (len(run.pop), 4)
+    path = main_module.save_generation(run, str(tmp_path))
+    loaded = main_module.load_run(path)
+    assert loaded.problem.n_ieq_constr == 4
     loaded.next()
     assert main_module.completed_generations(loaded) == 2
 

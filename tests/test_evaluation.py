@@ -22,7 +22,7 @@ PENALTY = 1.0e6
 # the limits of settings.constraints, with coverage gaps not permitted
 LIMITS = types.SimpleNamespace(
     penalty=PENALTY, max_satellites=60, max_gdop=10.0, max_hdop=10.0,
-    max_dv_per_year=1.0, max_coverage_gap=None)
+    max_dv_per_year=1.0, max_coverage_gap=None, max_apoapsis=None)
 
 
 def design(s, p, a=12000.0):
@@ -504,3 +504,49 @@ def test_a_design_with_100_satellites_can_be_feasible():
     assert G[0, 0] == 40.0  # infeasible with the limit of 60
     _, G = evaluation.encode(results, x, no_satellite_limit())
     assert (G <= 0).all()
+
+
+# ---------------------------------------------------------------------------
+# constraints.max_apoapsis: limit on a (1 + e)
+# ---------------------------------------------------------------------------
+def apoapsis_limits(limit, satellites=60, gap=None):
+    return types.SimpleNamespace(**dict(vars(LIMITS), max_apoapsis=limit,
+                                        max_satellites=satellites,
+                                        max_coverage_gap=gap))
+
+
+def test_apoapsis_radius():
+    x = np.array([[20000.0, 0.5, 0, 0, 3, 3, 0], [10000.0, 0.0, 0, 0, 3, 3, 0]])
+    assert evaluation.apoapsis_radius(x).tolist() == [30000.0, 10000.0]
+
+
+def test_constraint_count_with_an_apoapsis_limit():
+    assert evaluation.constraint_count(apoapsis_limits(30000.0)) == 5
+    assert evaluation.constraint_count(apoapsis_limits(30000.0, None)) == 4
+    assert evaluation.constraint_count(
+        apoapsis_limits(30000.0, None, 0.1)) == 5
+
+
+def test_apoapsis_column_follows_the_delta_v_column():
+    # the other columns and F are the same bit for bit; the apoapsis
+    # column is a fraction of the limit, also for a failed design
+    gdop = np.linspace(1.0, 4.0, 40)
+    x = np.array([[20000.0, 0.5, 55.0, 30.0, 4, 6, 0.5],    # on the limit
+                  [40000.0, 0.25, 55.0, 30.0, 4, 6, 0.5],   # 50000 km
+                  [10000.0, 0.2, 55.0, 30.0, 3, 3, 0.5]])   # 12000 km
+    results = [_measured(gdop, gdop * 0.5, [0.1], t=24),
+               failed(24), _measured(gdop, gdop * 0.5, [0.2], t=9)]
+    for satellites, gap in ((60, None), (None, None), (60, 0.1)):
+        F0, G0 = evaluation.encode(results, x,
+                                   apoapsis_limits(None, satellites, gap))
+        F1, G1 = evaluation.encode(results, x,
+                                   apoapsis_limits(30000.0, satellites, gap))
+        assert hexes(F1) == hexes(F0)
+        k = 4 if satellites is not None else 3
+        assert hexes(np.delete(G1, k, axis=1)) == hexes(G0)
+        np.testing.assert_allclose(G1[:, k], [0.0, 50000 / 30000 - 1,
+                                              12000 / 30000 - 1])
+        if gap is not None:
+            # the gap column stays the last one
+            assert G1.shape[1] == G0.shape[1] + 1
+            assert hexes(G1[:, -1:]) == hexes(G0[:, -1:])

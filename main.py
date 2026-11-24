@@ -132,8 +132,10 @@ class iterationProblem(Problem):
         super().__init__(
             n_var=7,  # a, e, i, aop, s, p, f
             n_obj=4,  # gdop, hdop, deltav, t
-            # g1 to g4, and g5 (the coverage gaps) if
-            # constraints.max_coverage_gap is set (see evaluation.encode).
+            # GDoP, HDoP and delta v, plus the number of satellites, the
+            # apoapsis and the coverage gaps if constraints.max_satellites,
+            # max_apoapsis and max_coverage_gap are set (see
+            # evaluation.encode and evaluation.constraint_count).
             # n_ieq_constr is an attribute of every pymoo Problem, so it is
             # saved with the generations, and a resumed run uses the
             # settings stored with the run (see resume_settings)
@@ -190,19 +192,22 @@ class ConstraintCountError(ValueError):
     pass
 
 
-# raises ConstraintCountError if constraints.max_satellites and
-# constraints.max_coverage_gap of the current settings give another number
+# raises ConstraintCountError if constraints.max_satellites, max_apoapsis
+# and max_coverage_gap of the current settings give another number
 # of constraints than the problem (of a new or a saved run) has
 def check_constraint_count(problem):
     expected = evaluation.constraint_count(settings.constraints)
     if problem.n_ieq_constr != expected:
         raise ConstraintCountError(
-            "constraints.max_satellites (%s) and "
+            "constraints.max_satellites (%s), "
+            "constraints.max_apoapsis (%s) and "
             "constraints.max_coverage_gap (%s) give %d constraints, but "
             "this run was started with %d. Use the settings of the run "
             "(see resume_settings): a run from before the settings were "
-            "stored needs max_satellites: 60 and max_coverage_gap: null" %
+            "stored needs max_satellites: 60, max_apoapsis: null and "
+            "max_coverage_gap: null" %
             (settings.constraints.max_satellites,
+             settings.constraints.max_apoapsis,
              settings.constraints.max_coverage_gap, expected,
              problem.n_ieq_constr))
 

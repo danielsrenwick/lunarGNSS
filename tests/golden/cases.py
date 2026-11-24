@@ -54,6 +54,8 @@ SETTINGS = {
     ("satellite", "mass"): 250.0,
     ("constraints", "penalty"): 1.0e6,
     ("constraints", "max_satellites"): 60,
+    # null: no apoapsis constraint, as in the original problem
+    ("constraints", "max_apoapsis"): None,
     ("constraints", "max_gdop"): 10.0,
     ("constraints", "max_hdop"): 10.0,
     # km/s per year. It was max_dv = 1.0 km/s for the run; the value is
