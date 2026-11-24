@@ -301,6 +301,30 @@ def test_pool_created_once_with_initializer_and_reused(main, monkeypatch):
     assert main._test_registered == [main.close_pool]
 
 
+def test_largest_designs_are_simulated_first(main, monkeypatch):
+    fn, calls = fake_results()
+    monkeypatch.setattr(main.analysis, "constellationAnalysis", fn)
+    # 9, 20, 36, 20 and 12 satellites
+    designs = np.array([[8000.0, 0.1, 50.0, 0.0, 3, 3, 0.1],
+                        [8100.0, 0.1, 50.0, 0.0, 4, 5, 0.2],
+                        [8200.0, 0.1, 50.0, 0.0, 6, 6, 0.3],
+                        [8300.0, 0.1, 50.0, 0.0, 5, 4, 0.4],
+                        [8400.0, 0.1, 50.0, 0.0, 3, 4, 0.5]])
+    results = main.poolHandler(designs)
+    # the simulation order: most satellites first, ties in their old order
+    assert [c[0][0] for c in calls] == [8200.0, 8100.0, 8300.0, 8400.0,
+                                       8000.0]
+    # the results are in the order of the designs
+    assert [r[3] for r in results] == [9, 20, 36, 20, 12]
+
+
+def test_simulation_order(main):
+    designs = [[0, 0, 0, 0, 3, 3, 0], [0, 0, 0, 0, 10, 6, 0],
+               [0, 0, 0, 0, 2.9999999, 3.0000001, 0], [0, 0, 0, 0, 4, 4, 0]]
+    assert main.simulation_order(designs).tolist() == [1, 3, 0, 2]
+    assert main.simulation_order(np.zeros((0, 7))).tolist() == []
+
+
 def test_pool_size_from_argument_and_close(main, monkeypatch):
     monkeypatch.setattr(config, "MAX_TASKS_PER_CHILD", 7)
     pool = main.get_pool(3)
