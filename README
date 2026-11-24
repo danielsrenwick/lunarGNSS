@@ -1,17 +1,104 @@
-Steps to run the simulation:
+Lunar GNSS constellation optimiser
+==================================
 
-1. Install anaconda following the appropriate steps for your OS
-2. Add the conda-forge channel to your installation:
-	$ conda config --add channels conda-forge
-	$ conda config --set channel_priority strict
-3. Create a fresh Python 3 anaconda env called lunarGNSS and activate it:
-	$ conda create -n lunarGNSS
+Optimises Walker constellations around the Moon for navigation (GDOP, HDOP,
+station-keeping delta v and number of satellites) with Orekit and pymoo.
+All shared settings (step size, elevation mask, limits, number of CPUs, ...)
+are in config.py.
+
+WARNING: old results
+--------------------
+The files in results/ and generationsOld/ were made BEFORE the fixes on this
+branch. Those runs used the Earth gravity field (EIGEN-6S) around the Moon,
+had no 10 deg elevation mask, and had other errors (DOP of 0 on failure,
+fixed-step integrator, plane change from inclination only, true instead of
+mean anomaly phasing, per-generation normalisation in dataPrep.py).
+Do not use those numbers. Run the optimisation again to regenerate them.
+dataPrep.py can still read the old generation files (they refer to the
+class __main__.iterationProblem of the old main.py), for example to compare
+old and new runs.
+
+Install
+-------
+1. Install conda (Miniforge or Anaconda).
+2. Create and activate the environment from environment.yml:
+	$ conda env create -f environment.yml
 	$ conda activate lunarGNSS
-4. Install the necessary conda packages:
-	$ conda install orekit numpy pandas plotly tqdm
-5. Install pymoo using pip:
-	$ pip install -U pymoo
-6. Due to a current bug within pymoo, scipy needs to be reverted to a previous version:
-	$ conda install scipy=1.6.3
 
-Read the comments in main.py which will instruct you on how to operate the scripts
+The versions are pinned, because the code uses the pymoo 0.4 API and the
+Orekit 10 API:
+	python=3.8, orekit=10.3 (conda-forge), numpy=1.21, scipy=1.6.3,
+	pandas=1.3, tqdm, pytest, and pymoo==0.4.2.2 (pip)
+Do NOT run "pip install -U pymoo" (pymoo 0.5+ has a different API) and do
+not update orekit to 12+ (PositionAngle was renamed).
+
+Notes:
+- On Linux, PyPI has only the source package of pymoo 0.4.2.2 (wheels exist
+  for macOS x86_64 and Windows). pip builds it; if its compiled modules
+  cannot be built, pymoo prints "Compilation Failed" and installs its pure
+  Python code, which gives the same results more slowly.
+- conda-forge has no orekit 10.3 build for Apple Silicon (osx-arm64). Use the
+  Intel build under Rosetta:
+	$ CONDA_SUBDIR=osx-64 conda env create -f environment.yml
+
+Run the optimisation
+--------------------
+From the repository folder:
+	$ python main.py [--resume FILE] [--generations-dir DIR] [--cpus N]
+
+	--resume FILE          continue from a saved generation file
+	                       (for example generations/evolution_120.npy)
+	--generations-dir DIR  folder for the saved generations
+	                       (default: generations/, made if it does not exist)
+	--cpus N               number of worker processes (default: config.CPUS)
+
+Each worker runs its own JVM; the heap of each JVM is limited by
+config.JVM_MAX_HEAP. One file evolution_N.npy is saved per generation. Stop
+the run with Ctrl+C at any time and continue later with --resume.
+
+Prepare the results
+-------------------
+	$ python dataPrep.py [--generations-dir DIR] [--first N] [--last N] [--output FILE]
+
+This loads generations N = 6 (default) up to the last saved one, keeps the
+designs within the limits in config.py (MAX_GDOP, MAX_HDOP, MAX_DV_REPORT,
+MAX_SATELLITES), removes duplicates, normalises the objectives once over all
+the kept designs and adds the PBI decomposition value "Decomp" (lower is
+better). The default output is results/results.csv.
+
+Station-keeping delta v
+-----------------------
+The delta v objective compares the mean orbital elements at the start and
+at the end of each run (dv.py). Each mean is an average over one orbital
+period, but over at most half the run (config.DV_WINDOW_MAX_FRACTION), so
+the two averaging windows never overlap. The drift between the two window
+centres is then extended linearly to the first and the last sample time.
+Thus every design is compared over the same time, whatever its period. For
+a period longer than half the run (a above about 35,700 km for 14 days),
+each window is shorter than one orbit, so part of the short-period
+oscillation stays in the mean elements.
+
+Data files
+----------
+orekit-data.zip
+	Orekit data (time scales, Earth orientation, planetary ephemerides).
+
+data/grgm1200a_deg10.gfc
+	Lunar gravity field GRGM1200A (Lemoine et al. 2014,
+	doi:10.1002/2014GL060027; NASA PDS data set GRAIL-L-LGRS-5-RDR-V1.0,
+	product gggrx_1200a_sha.tab), truncated to degree and order 10 and
+	converted to the ICGEM format with tools/sha_to_icgem.py. The header of
+	the file gives the source URL and the details of the conversion.
+	To make it again:
+	$ python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg10.gfc \
+		--max-degree 10 --model-name GRGM1200A
+
+Tests
+-----
+From the repository folder:
+	$ pytest
+The tests use fakes for Orekit and pymoo (tests/fakes/) and synthetic data,
+so they do not need a JVM. The tests that check the real data files of the
+repository (for example data/grgm1200a_deg10.gfc) are not part of the
+default run. To run them:
+	$ pytest -m shipped_data
