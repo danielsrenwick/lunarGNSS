@@ -75,7 +75,8 @@ NO_STATS = CoveredStats()
 class EvalResult:
     outcome: Outcome
     # short code: "ok", "coverage_gap", "nan_dv" (both joined with "+"),
-    # "surface_impact", "orekit_error", "frame_error" or "bug"
+    # "surface_impact", "orekit_error", "frame_error", "worker_crash" or
+    # "bug"
     reason: str
     # number of satellites of the design
     t: int
@@ -202,6 +203,13 @@ def propagation_failed(states, t):
 # the propagation loop (for example while the propagators were built)
 def java_failure(t, message):
     return EvalResult(Outcome.PROPAGATION_FAILED, "orekit_error", int(t),
+                      message=message)
+
+
+# the record of a design whose worker process stopped (for example a
+# SIGSEGV of its JVM) on each try, or took too long; message gives why
+def worker_crash(t, message):
+    return EvalResult(Outcome.PROPAGATION_FAILED, "worker_crash", int(t),
                       message=message)
 
 
@@ -387,3 +395,59 @@ def append_jsonl(path, results, X, generation=None, session=None):
     with open(path, "a", encoding="utf-8") as handle:
         for line in lines:
             handle.write(line + "\n")
+
+
+# the outcome buckets of the progress display (main.format_summary,
+# progress.jsonl and progress.py). Each design goes in one bucket only,
+# so the buckets add up to the number of evaluated designs:
+#   ok       OK: the propagation completed and nothing was missing
+#   gaps     PARTIAL with coverage gaps only (reason "coverage_gap")
+#   escapes  PARTIAL with one or more satellites without a closed orbit at
+#            the end (reason "nan_dv" or "coverage_gap+nan_dv", or
+#            n_nan_dv > 0). A design with gaps AND escapes is an escape:
+#            the lost satellite is the larger problem
+#   failed   PROPAGATION_FAILED, for each reason ("surface_impact",
+#            "orekit_error", "frame_error", ...)
+#   bug      BUG (a Python error; the run stops after the generation)
+BUCKETS = ("ok", "gaps", "escapes", "failed", "bug")
+
+
+# the bucket of one design from its outcome (an Outcome, its name or its
+# number), its reason and its number of NaN delta v values. A reader of
+# evaluations.jsonl can use it with the fields of a record
+def outcome_bucket(outcome, reason="", n_nan_dv=0):
+    if isinstance(outcome, str):
+        outcome = Outcome[outcome]
+    outcome = Outcome(outcome)
+    if outcome == Outcome.OK:
+        return "ok"
+    if outcome == Outcome.PROPAGATION_FAILED:
+        return "failed"
+    if outcome == Outcome.BUG:
+        return "bug"
+    parts = (reason or "").split("+")
+    if "nan_dv" in parts or (n_nan_dv or 0) > 0:
+        return "escapes"
+    return "gaps"
+
+
+# the counts of the outcome buckets of the results (see BUCKETS), as a
+# dict with one int for each bucket, and the details:
+#   escaped_satellites  the sum of n_nan_dv over all the designs
+#   escapes_with_gaps   the escapes that also have coverage gaps
+#   failed_reasons      {reason: count} of the failed designs
+def outcome_counts(results):
+    counts = dict.fromkeys(BUCKETS, 0)
+    details = {"escaped_satellites": 0, "escapes_with_gaps": 0,
+               "failed_reasons": {}}
+    for r in results:
+        bucket = outcome_bucket(r.outcome, r.reason, r.n_nan_dv)
+        counts[bucket] += 1
+        details["escaped_satellites"] += int(r.n_nan_dv or 0)
+        if bucket == "escapes" and (
+                "coverage_gap" in (r.reason or "").split("+")):
+            details["escapes_with_gaps"] += 1
+        if bucket == "failed":
+            reasons = details["failed_reasons"]
+            reasons[r.reason] = reasons.get(r.reason, 0) + 1
+    return counts, details

@@ -79,7 +79,7 @@ def install(monkeypatch, data_dir):
         handle.write(b"synthetic")
     gravity = os.path.join(data_dir, "gravity")
     os.makedirs(gravity, exist_ok=True)
-    with open(os.path.join(gravity, "grgm1200a_deg10.gfc"), "w") as handle:
+    with open(os.path.join(gravity, "grgm1200a_deg20.gfc"), "w") as handle:
         handle.write("synthetic\n")
     settings = config.settings
     monkeypatch.setattr(settings.orekit, "data_file", archive)

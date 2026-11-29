@@ -12,7 +12,7 @@ import pytest
 import config
 from fakes.fake_orekit import install_fake_orekit, fake_orekit
 
-GRAVITY_FILE = "grgm1200a_deg10.gfc"
+GRAVITY_FILE = "grgm1200a_deg20.gfc"
 
 
 @pytest.fixture

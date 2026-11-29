@@ -58,8 +58,12 @@ RUN_SETTINGS_FILE = "settings.yaml"
 #   6  simulation.duration (seconds) is simulation.duration_days (days).
 #      The objectives are the same, so a version 5 file is converted when
 #      it is read (see _from_version_5)
+#   7  optimiser.termination has the hypervolume rule (min_generations,
+#      window, hv_tol, max_generations, max_hours) in place of tol, n_skip
+#      and period. The objectives are the same, so a version 6 file is
+#      converted when it is read (see _from_version_6)
 # A settings file without the key (config.yaml) is read as this version
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # seconds in one day: simulation.duration_days is converted to seconds
 SECONDS_PER_DAY = 86400.0
 # the first version with the delta v in km/s per year. An older stored
@@ -76,6 +80,7 @@ class OldDeltaVError(ValueError):
 
 
 Positive = Annotated[float, Field(gt=0)]
+NonNegativeInt = Annotated[int, Field(ge=0)]
 NonNegative = Annotated[float, Field(ge=0)]
 PositiveInt = Annotated[int, Field(gt=0)]
 Probability = Annotated[float, Field(ge=0, le=1)]
@@ -333,14 +338,57 @@ class Mutation(_Section):
     eta: Positive
 
 
+# the keys of optimiser.termination before version 7 (RobustTermination of
+# pymoo). A file with one of them gets an error that names the new keys
+_OLD_TERMINATION_KEYS = ("tol", "n_skip", "period")
+# the values of the new keys in a converted version 6 file (see
+# _from_version_6); they are also the defaults of Termination and the
+# values of config.yaml
+TERMINATION_DEFAULTS = {"min_generations": 30, "window": 20,
+                        "hv_tol": 0.005, "max_generations": 300,
+                        "max_hours": None}
+
+
+# the stop rule of the optimiser (main.HypervolumeTermination). After each
+# generation, the hypervolume of the feasible designs is calculated in a
+# fixed box. The run stops when the relative gain of the hypervolume over
+# the last `window` generations is less than hv_tol (checked from
+# min_generations), at max_generations, or after max_hours (if not null)
 class Termination(_Section):
-    tol: Positive
-    n_skip: Annotated[int, Field(ge=0)]
-    period: PositiveInt
+    @model_validator(mode="before")
+    @classmethod
+    def _removed(cls, data):
+        if isinstance(data, dict):
+            old = [key for key in _OLD_TERMINATION_KEYS if key in data]
+            if old:
+                raise ValueError(
+                    "optimiser.termination.%s: tol, n_skip and period are "
+                    "no longer settings. The run now stops on the "
+                    "hypervolume of the feasible designs. Use "
+                    "min_generations, window, hv_tol, max_generations and "
+                    "max_hours instead (see config.yaml)" % ", ".join(old))
+        return data
+
+    min_generations: PositiveInt = TERMINATION_DEFAULTS["min_generations"]
+    window: PositiveInt = TERMINATION_DEFAULTS["window"]
+    hv_tol: NonNegative = TERMINATION_DEFAULTS["hv_tol"]
+    max_generations: PositiveInt = TERMINATION_DEFAULTS["max_generations"]
+    # None (null in the file): no limit on the time
+    max_hours: Optional[Positive] = TERMINATION_DEFAULTS["max_hours"]
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.min_generations > self.max_generations:
+            raise ValueError("min_generations must not be larger than "
+                             "max_generations")
+        return self
 
 
 class Optimiser(_Section):
     population_size: PositiveInt
+    # the random seed of run.setup. A default (the value that main.py
+    # always used before), so the settings of earlier runs stay valid
+    seed: Annotated[int, Field(ge=0)] = 1
     reference_directions: ReferenceDirections
     bounds: Bounds
     integer_margin: Annotated[float, Field(ge=0, lt=1)]
@@ -353,6 +401,12 @@ class Optimiser(_Section):
 class Parallel(_Section):
     cpus: PositiveInt
     max_tasks_per_child: Optional[PositiveInt]
+    # the number of times a design is sent again after its worker stopped
+    # (for example a SIGSEGV of the JVM); then it is a "worker_crash"
+    # failure. A default, so the settings of earlier runs stay valid
+    retries: NonNegativeInt = 2
+    # the maximum minutes of one design; None: no limit
+    timeout_minutes: Optional[Positive] = None
 
 
 class Results(_Section):
@@ -420,7 +474,6 @@ def check_run_dv_unit(path):
         _check_dv_version(path, data.get("schema_version", SCHEMA_VERSION))
 
 
-# reads and checks a settings file and returns a new Settings object
 # converts the data of a version 5 stored settings file to version 6:
 # simulation.duration (seconds) becomes simulation.duration_days. The
 # objectives of the two versions are the same, so the run can resume
@@ -434,6 +487,24 @@ def _from_version_5(data):
     return data
 
 
+# converts the data of a version 6 stored settings file to version 7: the
+# keys tol, n_skip and period of optimiser.termination are removed, and
+# the new keys get TERMINATION_DEFAULTS. The objectives of the two versions
+# are the same, so the run can resume, with the new stop rule
+def _from_version_6(data):
+    optimiser = data.get("optimiser")
+    if isinstance(optimiser, dict) and isinstance(
+            optimiser.get("termination"), dict):
+        termination = {key: value
+                       for key, value in optimiser["termination"].items()
+                       if key not in _OLD_TERMINATION_KEYS}
+        for key, value in TERMINATION_DEFAULTS.items():
+            termination.setdefault(key, value)
+        data = dict(data, optimiser=dict(optimiser, termination=termination))
+    return data
+
+
+# reads and checks a settings file and returns a new Settings object
 def read_settings(path):
     path = os.path.abspath(path)
     with open(path, encoding="utf-8") as handle:
@@ -446,8 +517,12 @@ def read_settings(path):
     # has (see dump_settings)
     version = data.pop("schema_version", SCHEMA_VERSION)
     _check_dv_version(path, version)
+    # an older version is converted one step at a time: 5 -> 6 -> 7
     if version == 5:
         data = _from_version_5(data)
+        version = 6
+    if version == 6:
+        data = _from_version_6(data)
     elif version != SCHEMA_VERSION:
         raise ValueError("%s: schema_version %r is not supported (this "
                          "program reads version %d)" %

@@ -3,12 +3,25 @@
 This folder contains the lunar gravity field that `propagator.py` uses.
 `orekit_setup.moon_gravity_provider()` loads it with an Orekit
 `ICGEMFormatReader` for the file name pattern `config.GRAVITY_FILE_PATTERN`
-(`^grgm1200a_deg10\.gfc$`), from the folder `config.GRAVITY_DATA_DIR`.
+(`gravity.file_pattern` in `config.yaml`, now `^grgm1200a_deg20\.gfc$`),
+from the folder `gravity.data_dir`.
 
 Do not use `orekit-data.zip` for the lunar field. That archive contains only
 the EIGEN-6S field, which is an Earth gravity field.
 
+## `grgm1200a_deg20.gfc`
+
+The same model, made in the same way, truncated to degree and order 20
+(the first 40 kB of the table, `--max-degree 20`). Its coefficients up to
+degree 10 are the same as those of `grgm1200a_deg10.gfc`. It is used since
+the semi-major axis can go down to 3500 km (1760 km altitude), where the
+terms from degree 11 to 20 are no longer small. At degree 20 the rotation
+between the PA frame and the IAU frame (see Frame below) is still of the
+order of arcminutes and is not corrected.
+
 ## `grgm1200a_deg10.gfc`
+
+The field of the first run (`gravity.degree` 10).
 
 | Item | Value |
 | --- | --- |
@@ -63,5 +76,5 @@ python tools/sha_to_icgem.py /tmp/grgm1200a/gggrx_1200a_sha_head.tab \
 The converter (`tools/sha_to_icgem.py`) stops at the first row above the
 maximum degree, and it gives an error if a coefficient is missing or appears
 twice. To use a higher degree, download more bytes (each row is 122 bytes),
-change `--max-degree` and the file name, and change `GRAVITY_DEGREE`,
-`GRAVITY_ORDER` and `GRAVITY_FILE_PATTERN` in `config.py`.
+change `--max-degree` and the file name, and change `gravity.degree`,
+`gravity.order` and `gravity.file_pattern` in `config.yaml`.

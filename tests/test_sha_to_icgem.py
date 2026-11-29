@@ -17,7 +17,7 @@ import config
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL_PATH = os.path.join(REPO_DIR, "tools", "sha_to_icgem.py")
-GFC_PATH = os.path.join(REPO_DIR, "data", "grgm1200a_deg10.gfc")
+GFC_PATH = os.path.join(REPO_DIR, "data", "grgm1200a_deg20.gfc")
 
 
 def _load_tool():

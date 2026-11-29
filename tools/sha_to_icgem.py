@@ -26,8 +26,8 @@ PotentialCoefficientsReader, so that the output parses without error:
       writes all of them explicitly anyway, including S(n, 0) = 0
 
 Example (run from the repository folder):
-    python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg10.gfc \\
-        --max-degree 10 --model-name GRGM1200A
+    python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg20.gfc \\
+        --max-degree 20 --model-name GRGM1200A
 
 The SHADR table is sorted by degree, so the script stops reading at the first
 row above the maximum degree. That means only the first few kilobytes of the
@@ -40,12 +40,12 @@ import decimal
 import math
 import sys
 
-# where the GRGM1200A table used for data/grgm1200a_deg10.gfc comes from
+# where the GRGM1200A table used for data/grgm1200a_deg10.gfc and data/grgm1200a_deg20.gfc comes from
 GRGM1200A_URL = ("https://pds-geosciences.wustl.edu/grail/grail-l-lgrs-5-rdr-v1/"
                  "grail_1001/shadr/gggrx_1200a_sha.tab")
 
 # default output; the file name must match gravity.file_pattern in config.yaml
-DEFAULT_OUTPUT = "data/grgm1200a_deg10.gfc"
+DEFAULT_OUTPUT = "data/grgm1200a_deg20.gfc"
 
 # conversion factors from the SHADR units to SI (exact powers of ten)
 KM_TO_M = 10 ** 3
@@ -296,7 +296,7 @@ def main(argv=None):
     parser.add_argument("source", help="SHADR .tab file (only its first rows are needed)")
     parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT,
                         help="ICGEM file to write (default: %(default)s)")
-    parser.add_argument("--max-degree", type=int, default=10,
+    parser.add_argument("--max-degree", type=int, default=20,
                         help="truncation degree and order (default: %(default)s)")
     parser.add_argument("--model-name", default="GRGM1200A",
                         help="model name written to the header (default: %(default)s)")

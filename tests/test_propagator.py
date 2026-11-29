@@ -15,7 +15,7 @@ def world(monkeypatch, tmp_path):
     archive.write_bytes(b"synthetic")
     gravity_dir = tmp_path / "data"
     gravity_dir.mkdir()
-    (gravity_dir / "grgm1200a_deg10.gfc").write_text("synthetic\n")
+    (gravity_dir / "grgm1200a_deg20.gfc").write_text("synthetic\n")
     monkeypatch.setattr(config.settings.orekit, "data_file", str(archive))
     monkeypatch.setattr(config.settings.gravity, "data_dir", str(gravity_dir))
     w = install_fake_orekit(monkeypatch)

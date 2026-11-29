@@ -23,8 +23,10 @@ simulation:
   # elements over this time (then scaled to one year). It must be at least
   # 2 * step_size. A longer time costs proportionally more simulation time
   # per design. One sidereal month is about 27.3 days: 28 separates the
-  # monthly Earth-driven variation from the drift better than 14
-  duration_days: 14.0
+  # monthly Earth-driven variation from the drift better than 14.
+  # 54.643 is two lunar orbits (2 x 27.321661 days, the sidereal month):
+  # two full cycles of the pull of the Earth
+  duration_days: 54.643
   # start date of each simulation (UTC)
   initial_date: 2021-01-01T23:30:00Z
   # number of sample times in each propagation chunk: all the satellites
@@ -120,12 +122,14 @@ events:
 # Lunar gravity field and Orekit data
 # ---------------------------------------------------------------------------
 gravity:
-  degree: 10
-  order: 10
+  # degree 20: the orbits down to optimiser.bounds.a = 3500 km (1760 km
+  # altitude) need more terms than degree 10 (data/README.md)
+  degree: 20
+  order: 20
   # folder that holds the lunar gravity field file (ICGEM format)
   data_dir: data
   # regular expression for the lunar gravity field file name
-  file_pattern: '^grgm1200a_deg10\.gfc$'
+  file_pattern: '^grgm1200a_deg20\.gfc$'
 
 orekit:
   # Orekit data archive (Earth orientation, ephemerides, time scales)
@@ -148,7 +152,9 @@ constraints:
   #     whatever its number of satellites. The number of satellites is
   #     still the 4th objective, so the optimiser prefers fewer
   #     satellites. There is no constraint g1.
-  max_satellites: 60
+  # 120: in the first run (limit 60), GDoP still decreased above 60
+  # satellites (1.67 at 60, 1.17 at 100)
+  max_satellites: 120
   max_gdop: 10.0
   # HDoP is never larger than GDoP, so a limit of 10 never acted. In a run
   # of 200 designs, 26 of the 27 designs with GDoP <= 10 (and an apoapsis
@@ -164,7 +170,10 @@ constraints:
   # 2.59 / 3.58 km/s per year at the 10th / 25th / 50th / 75th / 90th
   # percentiles. 3.0 removes the worst fifth. (The limit of the original
   # runs, 1.0 km/s for 14 days, is 26.1 km/s per year and removed nothing)
-  max_dv_per_year: 3.0
+  # 1.5: results.max_dv_per_year keeps only designs below 1.0, so 3.0 sent
+  # the search to designs that the results discard. 1.5 leaves a margin
+  # for the crossover
+  max_dv_per_year: 1.5
   # largest permitted fraction of the (time, surface point) DOP samples
   # without a GDoP or HDoP value (coverage gaps: fewer than four visible
   # satellites, or a singular geometry).
@@ -202,15 +211,20 @@ optimiser:
   reference_directions:
     method: energy
     seed: 1
+  # random seed of the optimiser (sampling, crossover, mutation and
+  # selection). The first run used 1. Another seed shows whether the
+  # front of a run is reproducible
+  seed: 2
   # range of each design variable [lower, upper]
   bounds:
-    a: [5000.0, 30000.0]    # semi-major axis, km (above 30000 km every
-                            # design violates constraints.max_apoapsis)
+    a: [3500.0, 22000.0]    # semi-major axis, km. In the first run, 30 of
+                            # 186 front designs were below 5500 km and no
+                            # report design was above 19211 km
     e: [0.0, 0.5]           # eccentricity
     i: [0.0, 90.0]          # inclination, deg
     aop: [0.0, 360.0]       # argument of periapsis, deg
-    s: [3, 10]              # satellites per plane (whole number)
-    p: [3, 10]              # planes (whole number)
+    s: [3, 12]              # satellites per plane (whole number); 12 x 12
+    p: [3, 12]              # planes (whole number)     = 144 > max_satellites
     f: [0.0, 1.0]           # Walker phasing as a fraction (constellation.py)
   # the float operators see s and p in bounds that are this much wider at
   # each end, as pymoo 0.4 did, so that after rounding every whole number
@@ -227,13 +241,35 @@ optimiser:
   mutation:
     prob: 1.0
     eta: 10.0
-  # stop when the objective space changed by at most tol in each of the
-  # last "period" checks; a check is made each (n_skip + 1)th generation.
-  # 1e-3 makes the run continue more or less without end
+  # when the run stops (main.HypervolumeTermination). After each
+  # generation, main.py calculates the hypervolume of the feasible designs
+  # in a fixed box: from 0 (GDoP, HDoP, delta v) and the smallest number of
+  # satellites (s * p of the lower bounds) to the constraint limits
+  # (max_gdop, max_hdop, max_dv_per_year, and max_satellites, or s * p of
+  # the upper bounds when max_satellites is null). The box has the volume
+  # 1. Each generation adds one line to <generations dir>/progress.jsonl.
+  # The run stops at the first of these:
+  #   - from generation min_generations, the relative gain of the
+  #     hypervolume over the last "window" generations,
+  #     (now - before) / now, is less than hv_tol
+  #   - generation max_generations
+  #   - max_hours hours in this process (null: no limit). The clock starts
+  #     again on --resume
+  # The old rule (tol 1e-3, n_skip 4, period 30, pymoo RobustTermination)
+  # almost never stopped. Its change was the largest of the shift of the
+  # ideal point, the shift of the nadir point and the IGD between two
+  # fronts, each relative to the range of the front, which also moves. The
+  # run stopped only when this change stayed at 1e-3 or less for 30
+  # generations in sequence. The ideal point or the nadir point moves by
+  # more than 1e-3 of the range when one design at the edge of the front
+  # changes, and with 200 designs and four objectives this occurs in
+  # almost every generation
   termination:
-    tol: 1.0e-3
-    n_skip: 4
-    period: 30
+    min_generations: 30
+    window: 20
+    hv_tol: 0.005
+    max_generations: 300
+    max_hours: null
   # folder for the saved optimiser state of each generation. main.py also
   # stores the settings of the run there (settings.yaml), and --resume
   # uses those settings, not this file
@@ -246,10 +282,17 @@ parallel:
   # number of worker processes; each worker runs its own JVM. Use the number
   # of physical CPU cores: on an 8 core, 16 thread CPU, 8, 16 and 24 workers
   # simulated the same number of designs per minute
-  cpus: 8
+  cpus: 16
   # number of designs each worker simulates before it is replaced; null
   # reuses the workers for the whole run (the JVM heap limit bounds memory)
   max_tasks_per_child: null
+  # number of times a design is sent again after its worker stopped (the
+  # JVM can crash with a SIGSEGV in JPype). After that, the design is a
+  # "worker_crash" failure (infeasible) and the run continues
+  retries: 2
+  # maximum minutes for one design; the worker is stopped and the design is
+  # sent again. null: no limit
+  timeout_minutes: null
 
 # ---------------------------------------------------------------------------
 # Post-processing (dataPrep.py)

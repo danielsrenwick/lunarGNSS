@@ -4,6 +4,7 @@ Every modified settings file is synthetic: it is written to tmp_path from
 the default file with one value changed.
 """
 import copy
+import re
 import datetime
 import os
 import subprocess
@@ -57,8 +58,9 @@ def test_default_file_has_the_values_of_the_old_config_py():
     s = config.read_settings(config.DEFAULT_CONFIG_FILE)
     assert s.simulation.step_size == 900.0
     # the file gives days; the code gets seconds
-    assert s.simulation.duration_days == 14.0
-    assert s.simulation.duration == 86400.0 * 14
+    # two lunar orbits, 2 x 27.321661 days (the original runs used 14)
+    assert s.simulation.duration_days == 54.643
+    assert s.simulation.duration == 86400.0 * 54.643
     assert s.simulation.initial_date == datetime.datetime(
         2021, 1, 1, 23, 30, 0, tzinfo=datetime.timezone.utc)
     assert s.simulation.propagation_chunk_samples == 96
@@ -81,20 +83,23 @@ def test_default_file_has_the_values_of_the_old_config_py():
             s.events.eclipse_max_iterations) == (900.0, 1.0e-3, 100)
     assert (s.events.crash_min_check, s.events.crash_threshold) == (1.0,
                                                                     1.0e-3)
-    assert (s.gravity.degree, s.gravity.order) == (10, 10)
+    # degree 20 for the orbits down to a = 3500 km (the original runs: 10)
+    assert (s.gravity.degree, s.gravity.order) == (20, 20)
     assert s.gravity.data_dir == os.path.join(REPO, "data")
-    assert s.gravity.file_pattern == r"^grgm1200a_deg10\.gfc$"
+    assert s.gravity.file_pattern == r"^grgm1200a_deg20\.gfc$"
     assert s.orekit.data_file == os.path.join(REPO, "orekit-data.zip")
     assert s.orekit.jvm_max_heap == "2048m"
     assert s.constraints.penalty == 1.0e6
     # max_hdop is tighter than the old 10, and the delta v limit is a rate
     # in km/s per year (the old 1.0 km/s for 14 days was 26.1 per year)
     assert (s.constraints.max_gdop, s.constraints.max_hdop,
-            s.constraints.max_dv_per_year) == (10.0, 4.0, 3.0)
-    # the limit of 60 satellites of the old config.py
-    assert s.constraints.max_satellites == 60
-    assert s.parallel.cpus == 8
+            s.constraints.max_dv_per_year) == (10.0, 4.0, 1.5)
+    # the old config.py and the first run had a limit of 60 satellites
+    assert s.constraints.max_satellites == 120
+    assert s.parallel.cpus == 16
     assert s.parallel.max_tasks_per_child is None
+    assert s.parallel.retries == 2
+    assert s.parallel.timeout_minutes is None
     assert s.optimiser.generations_dir == os.path.join(REPO, "generations")
     # km/s per year (the old 0.1 km/s for 14 days was 2.61 per year)
     assert s.results.max_dv_per_year == 1.0
@@ -106,16 +111,21 @@ def test_default_file_has_the_old_optimiser_settings():
     assert opt.population_size == 200
     assert (opt.reference_directions.method,
             opt.reference_directions.seed) == ("energy", 1)
-    assert opt.bounds.lower() == [5000.0, 0.0, 0.0, 0.0, 3.0, 3.0, 0.0]
-    # the old upper limit of a was 50000 km; above 30000 km every design
-    # violates constraints.max_apoapsis
-    assert opt.bounds.upper() == [30000.0, 0.5, 90.0, 360.0, 10.0, 10.0, 1.0]
+    # the old range of a was 5000 to 50000 km, and s and p were 3 to 10.
+    # The second run searches lower orbits and up to 144 satellites
+    assert opt.bounds.lower() == [3500.0, 0.0, 0.0, 0.0, 3.0, 3.0, 0.0]
+    assert opt.bounds.upper() == [22000.0, 0.5, 90.0, 360.0, 12.0, 12.0, 1.0]
+    # the first run used the seed 1 (then fixed in main.py)
+    assert opt.seed == 2
     assert opt.integer_margin == 0.5
     assert (opt.crossover.prob, opt.crossover.eta,
             opt.crossover.n_offsprings) == (0.9, 5.0, 2)
     assert (opt.mutation.prob, opt.mutation.eta) == (1.0, 10.0)
-    assert (opt.termination.tol, opt.termination.n_skip,
-            opt.termination.period) == (1.0e-3, 4, 30)
+    # the hypervolume rule (main.HypervolumeTermination), not the old
+    # tol 1e-3, n_skip 4, period 30
+    t = opt.termination
+    assert (t.min_generations, t.window, t.hv_tol, t.max_generations,
+            t.max_hours) == (30, 20, 0.005, 300, None)
 
 
 def test_default_file_has_the_old_post_processing_settings():
@@ -170,7 +180,7 @@ def test_missing_key_is_an_error(tmp_path):
     (("simulation", "step_size"), 1.0e9),            # longer than duration
     (("simulation", "min_elevation_deg"), 95.0),
     (("integrator", "min_step"), 1000.0),            # more than max_step
-    (("gravity", "order"), 12),                      # more than degree
+    (("gravity", "order"), 22),                      # more than degree
     (("delta_v", "harmonics"), -1),
     (("delta_v", "harmonics"), 21),                 # most probably a mistake
     (("delta_v", "harmonics"), 1.5),
@@ -183,11 +193,35 @@ def test_missing_key_is_an_error(tmp_path):
     (("optimiser", "reference_directions", "method"), "uniform"),
     (("orekit", "jvm_max_heap"), "lots"),
     (("parallel", "cpus"), 0),
+    (("parallel", "retries"), -1),
+    (("optimiser", "seed"), -1),
+    (("optimiser", "seed"), 1.5),
+    (("parallel", "retries"), 1.5),
+    (("parallel", "timeout_minutes"), 0),
     (("results", "weights"), [0.3, 0.3, 0.4]),
 ])
 def test_bad_value_is_an_error(tmp_path, keys, value):
     with pytest.raises(ValidationError):
         config.read_settings(changed(tmp_path, keys, value))
+
+
+def test_settings_without_the_seed_get_the_seed_of_the_first_run(tmp_path):
+    # main.py always used the seed 1 before optimiser.seed existed
+    data = copy.deepcopy(default_data())
+    del data["optimiser"]["seed"]
+    assert config.read_settings(
+        write(tmp_path, data)).optimiser.seed == 1
+
+
+def test_settings_without_the_worker_keys_get_the_defaults(tmp_path):
+    # the settings.yaml of a run before parallel.retries and
+    # parallel.timeout_minutes existed
+    data = copy.deepcopy(default_data())
+    del data["parallel"]["retries"]
+    del data["parallel"]["timeout_minutes"]
+    s = config.read_settings(write(tmp_path, data, "old.yaml"))
+    assert s.parallel.retries == 2
+    assert s.parallel.timeout_minutes is None
 
 
 def test_file_must_be_a_mapping(tmp_path):
@@ -367,12 +401,12 @@ def test_dumped_file_has_the_version_and_the_source(tmp_path):
     text = open(path, encoding="utf-8").read()
     assert "# source: %s\n" % original.source in text
     data = yaml.safe_load(text)
-    assert data["schema_version"] == config.SCHEMA_VERSION == 6
+    assert data["schema_version"] == config.SCHEMA_VERSION == 7
     assert "source" not in data
     # the sections are in the order of config.yaml, and each range is on
     # one line
     assert list(data)[1:] == list(default_data())
-    assert "  a: [5000.0, 30000.0]\n" in text
+    assert "  a: [3500.0, 22000.0]\n" in text
     # no temporary file is left
     assert sorted(os.listdir(str(tmp_path))) == ["settings.yaml", "source"]
 
@@ -387,7 +421,7 @@ def test_dump_replaces_an_old_file(tmp_path):
 
 def test_schema_version_is_checked(tmp_path):
     data = copy.deepcopy(default_data())
-    data["schema_version"] = 6
+    data["schema_version"] = 7
     assert config.read_settings(write(tmp_path, data)).moon.flattening == (
         0.0012)
     # version 3 has the delta v per year without the common node turn and
@@ -395,7 +429,7 @@ def test_schema_version_is_checked(tmp_path):
     # not from the fit over all the samples: a run of them must not resume
     # with the new delta v. A version from a later program is not read
     # either
-    for version in (3, 4, 7):
+    for version in (3, 4, 8):
         data["schema_version"] = version
         with pytest.raises(ValueError,
                            match="schema_version %d" % version) as error:
@@ -511,14 +545,14 @@ def test_diff_gives_each_changed_key_in_field_order():
     b = a.model_copy(deep=True)
     b.results.theta = 2.0
     b.simulation.duration_days = 0.5
-    b.optimiser.bounds.a = (6000.0, 30000.0)
-    b.optimiser.termination.period = 10
+    b.optimiser.bounds.a = (6000.0, 22000.0)
+    b.optimiser.termination.window = 10
     b.orekit.jvm_max_heap = None
     assert config.diff_settings(a, b) == [
-        ("simulation.duration_days", 14.0, 0.5),
+        ("simulation.duration_days", 54.643, 0.5),
         ("orekit.jvm_max_heap", "2048m", None),
-        ("optimiser.bounds.a", (5000.0, 30000.0), (6000.0, 30000.0)),
-        ("optimiser.termination.period", 30, 10),
+        ("optimiser.bounds.a", (3500.0, 22000.0), (6000.0, 22000.0)),
+        ("optimiser.termination.window", 20, 10),
         ("results.theta", 0.5, 2.0),
     ]
     # the other direction gives the same keys with the values swapped
@@ -529,7 +563,7 @@ def test_diff_gives_each_changed_key_in_field_order():
 def test_flat_settings_has_every_key_once():
     flat = config.flat_settings(config.settings)
     assert flat["optimiser.reference_directions.method"] == "energy"
-    assert flat["optimiser.bounds.s"] == (3, 10)
+    assert flat["optimiser.bounds.s"] == (3, 12)
     assert "source" not in flat
     assert len(flat) == len(set(flat))
     assert list(flat)[0] == "simulation.step_size"
@@ -600,26 +634,137 @@ def test_duration_in_seconds_names_the_new_key(tmp_path):
 
 
 def test_version_5_file_is_converted_to_days(tmp_path):
-    # a stored settings file of version 5 has the duration in seconds;
-    # the objectives are the same, so it is converted and the run resumes
+    # a stored settings file of version 5 has the duration in seconds and
+    # the old termination keys; the objectives are the same, so it is
+    # converted (5 -> 6 -> 7) and the run resumes
     data = copy.deepcopy(default_data())
     data["schema_version"] = 5
-    data["simulation"]["duration"] = data["simulation"].pop(
-        "duration_days") * 86400.0
+    del data["simulation"]["duration_days"]
+    data["simulation"]["duration"] = 1209600.0
+    data["optimiser"]["termination"] = OLD_TERMINATION
     s = config.read_settings(write(tmp_path, data))
     assert s.simulation.duration_days == 14.0
     assert s.simulation.duration == 1209600.0
-    # a dump of it is a version 6 file in days
+    assert s.optimiser.termination.model_dump() == (
+        config.TERMINATION_DEFAULTS)
+    # a dump of it is a version 7 file in days, with the new rule
     path = config.dump_settings(s, str(tmp_path / "again.yaml"))
     again = yaml.safe_load(open(path, encoding="utf-8"))
-    assert again["schema_version"] == 6
+    assert again["schema_version"] == 7
     assert again["simulation"]["duration_days"] == 14.0
     assert "duration" not in again["simulation"]
+    assert again["optimiser"]["termination"] == config.TERMINATION_DEFAULTS
+
+
+# ---------------------------------------------------------------------------
+# optimiser.termination (the hypervolume rule, schema version 7)
+# ---------------------------------------------------------------------------
+# the termination section of a stored settings file of version 6 or older
+OLD_TERMINATION = {"tol": 1.0e-3, "n_skip": 4, "period": 30}
+
+
+def test_termination_defaults_without_the_keys(tmp_path):
+    data = copy.deepcopy(default_data())
+    data["optimiser"]["termination"] = {}
+    t = config.read_settings(write(tmp_path, data)).optimiser.termination
+    assert t.model_dump() == config.TERMINATION_DEFAULTS == {
+        "min_generations": 30, "window": 20, "hv_tol": 0.005,
+        "max_generations": 300, "max_hours": None}
+
+
+@pytest.mark.parametrize("key", ["tol", "n_skip", "period"])
+def test_old_termination_keys_name_the_new_keys(tmp_path, key):
+    data = copy.deepcopy(default_data())
+    data["optimiser"]["termination"][key] = OLD_TERMINATION[key]
+    with pytest.raises(ValidationError) as error:
+        config.read_settings(write(tmp_path, data))
+    text = str(error.value)
+    assert "optimiser.termination.%s" % key in text
+    for new in ("min_generations", "window", "hv_tol", "max_generations",
+                "max_hours"):
+        assert new in text
+
+
+@pytest.mark.parametrize("key, value", [
+    ("min_generations", 0), ("window", 0), ("hv_tol", -0.001),
+    ("max_generations", 0), ("max_hours", 0.0), ("max_hours", -1.0),
+    ("window", 2.5), ("max_hours", "soon")])
+def test_bad_termination_value_is_an_error(tmp_path, key, value):
+    with pytest.raises(ValidationError, match=key):
+        config.read_settings(changed(
+            tmp_path, ("optimiser", "termination", key), value))
+
+
+@pytest.mark.parametrize("key, value", [
+    ("hv_tol", 0.0), ("max_hours", 0.25), ("max_hours", 48),
+    ("min_generations", 300), ("window", 1)])
+def test_good_termination_value_is_accepted(tmp_path, key, value):
+    t = config.read_settings(changed(
+        tmp_path, ("optimiser", "termination", key), value)).optimiser.termination
+    assert getattr(t, key) == value
+
+
+def test_min_generations_must_not_be_above_max_generations(tmp_path):
+    data = copy.deepcopy(default_data())
+    data["optimiser"]["termination"].update(min_generations=31,
+                                            max_generations=30)
+    with pytest.raises(ValidationError, match="min_generations"):
+        config.read_settings(write(tmp_path, data))
+
+
+def test_version_6_file_is_converted_to_the_hypervolume_rule(tmp_path):
+    # a stored settings file of version 6 has tol, n_skip and period. The
+    # objectives are the same, so the old keys are removed and the new
+    # keys get the defaults
+    data = copy.deepcopy(default_data())
+    data["schema_version"] = 6
+    data["optimiser"]["termination"] = dict(OLD_TERMINATION)
+    s = config.read_settings(write(tmp_path, data))
+    assert s.optimiser.termination.model_dump() == (
+        config.TERMINATION_DEFAULTS)
+    # the other values are those of the file (the relative paths are
+    # relative to the folder of each file, so they differ)
+    expected = config.read_settings(config.DEFAULT_CONFIG_FILE)
+    paths = {"gravity.data_dir", "orekit.data_file",
+             "optimiser.generations_dir", "results.output"}
+    assert [key for key, _, _ in config.diff_settings(expected, s)
+            if key not in paths] == []
+    # a version 6 file without the old keys gets the defaults too
+    data["optimiser"]["termination"] = {}
+    s = config.read_settings(write(tmp_path, data))
+    assert s.optimiser.termination.model_dump() == (
+        config.TERMINATION_DEFAULTS)
+
+
+def test_version_7_file_with_the_old_keys_is_refused(tmp_path):
+    # only a file of version 6 or older is converted
+    data = copy.deepcopy(default_data())
+    data["schema_version"] = 7
+    data["optimiser"]["termination"] = dict(OLD_TERMINATION)
+    with pytest.raises(ValidationError, match="hv_tol"):
+        config.read_settings(write(tmp_path, data))
+
+
+def test_config_yaml_and_readme_document_the_termination():
+    text = open(config.DEFAULT_CONFIG_FILE, encoding="utf-8").read()
+    for line in ("min_generations: 30", "window: 20", "hv_tol: 0.005",
+                 "max_generations: 300", "max_hours: null"):
+        assert line in text
+    assert "progress.jsonl" in text
+    assert "almost never stopped" in text
+    assert "again on --resume" in text
+    assert not re.search(r"^\s+(tol|n_skip|period):", text, re.MULTILINE)
+    readme = open(os.path.join(REPO, "README"), encoding="utf-8").read()
+    assert "When the run stops" in readme
+    assert "progress.jsonl" in readme
+    assert "HypervolumeTermination" in readme
+    assert "Version 7" in readme
+    assert "window fills again" in readme
 
 
 def test_config_yaml_documents_duration_and_coverage_gap():
     text = open(config.DEFAULT_CONFIG_FILE, encoding="utf-8").read()
-    assert "duration_days: 14.0" in text and "DAYS" in text
+    assert "duration_days: 54.643" in text and "DAYS" in text
     assert "2 * step_size" in text
     assert "max_coverage_gap: null" in text
     assert "problem definition" in text

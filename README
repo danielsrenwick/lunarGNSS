@@ -45,6 +45,10 @@ To move to newer releases within the bounds in pyproject.toml:
 and commit uv.lock. After a change to the dependencies in pyproject.toml,
 run "uv lock" and "uv sync" again and commit uv.lock.
 
+For progress.py, the PNG of the progress of a run (optional, see "Watch
+the progress"):
+	$ uv sync --group plot
+
 For the notebook results/resultsPlotting.ipynb (optional):
 	$ uv sync --group notebook
 	$ uv run --group notebook jupyter notebook results/resultsPlotting.ipynb
@@ -86,9 +90,157 @@ with --resume from the last saved generation; that generation is then
 evaluated again, and its new records have a new session. A Java (Orekit) error or a crash into the Moon is a
 failed design and gets the penalty, as before.
 
+A JVM can crash (a SIGSEGV in JPype writes hs_err_pid*.log), and then its
+worker process stops. The pool (workers.SupervisedPool) starts a new
+worker and sends the design again, ahead of the others, and prints one
+line such as "design 16 (63 satellites): the worker stopped (signal
+SIGABRT); it is sent again (retry 1 of 2)". The number is the row of the
+design in the generation. A design whose worker stops more than
+parallel.retries times (default 2) is a failed design with the reason
+worker_crash, and the run continues. parallel.timeout_minutes (default
+null, no limit) stops a design that takes too long in the same way. A
+worker that is not ready 10 minutes after its start is stopped too. If 3
+workers in sequence stop before they are ready, the run stops with
+workers.WorkerError. With --resume, parallel.retries and
+parallel.timeout_minutes come from the settings file of the session (the
+--config file or config.yaml), not from the stored run.
+
 Set parallel.cpus (or --cpus) to the number of physical CPU cores. Hardware
 threads beyond that give no gain: on an 8 core, 16 thread CPU, 8, 16 and 24
 workers simulated the same number of designs per minute.
+
+When the run stops
+------------------
+main.py stops the run when the front of the feasible designs does not
+improve (main.HypervolumeTermination, optimiser.termination of
+config.yaml). After each generation it calculates the hypervolume of the
+feasible designs that CTAEA keeps (its two archives, pop and da). The box
+of the hypervolume is fixed:
+
+	        GDOP      HDOP      dV (km/s per year)  T
+	lower   0         0         0                   s * p of the lower bounds (9)
+	upper   max_gdop  max_hdop  max_dv_per_year     max_satellites, or s * p of
+	                                                the upper bounds (100) if null
+
+Each objective is scaled to 0..1 in the box, and the reference point is 1
+in each objective, so the hypervolume is from 0 to 1. A feasible design
+satisfies the limits, so it is in the box. A design on the upper end of
+the box adds no volume. With no feasible design, the hypervolume is 0.
+algorithm.opt is not used: when CTAEA has fewer feasible designs than the
+population size, opt also has infeasible designs, and an infeasible design
+can hide a feasible one.
+
+The run stops at the first of these:
+
+- from generation min_generations (30), the relative gain of the
+  hypervolume over the last window (20) generations, (now - before) / now,
+  is less than hv_tol (0.005). A hypervolume that becomes smaller also
+  stops the run. With a hypervolume of 0 this check does not stop the run.
+- generation max_generations (300).
+- max_hours hours (null: no limit) since main.py started. The clock starts
+  again on --resume.
+
+Each generation adds one JSON line to <generations dir>/progress.jsonl:
+the session (as in evaluations.jsonl), the generation, the hypervolume
+(hv), the gain over the window (null until the window has a value), the
+number of different feasible objective vectors (n_feasible) and the reason
+for the stop (null while the run continues). The line also has the data of
+the progress display (see "Watch the progress").
+
+The old rule (tol, n_skip, period) almost never stopped: the change of the
+front had to stay at 1e-3 of its range or less for 30 generations in
+sequence. A settings file with tol, n_skip or period gives an error that
+names the new keys.
+
+--resume continues with the rule of the stored settings. The termination
+saved in the generation file is replaced. Its hypervolume history is kept
+if it is a HypervolumeTermination with the same box. A run from before this
+rule has no history, so the window fills again after the resume. A run
+that has already stopped (for example at max_generations) stops at once
+with the same reason, before it starts the workers or simulates a design.
+
+Watch the progress
+------------------
+While a generation runs, the progress bar shows the outcomes of the
+designs so far after the ETA:
+	45%|####5     | 9/20 [00:03<00:03, 2.84it/s, failed=0, gaps=3, escapes=1, lost_sats=2]
+lost_sats is the number of escaped satellites (satellites without a closed
+orbit at the end). bug=N is added if a design gives a Python error.
+
+After each generation, main.py prints a summary:
+	── generation 42 ──────────────────────── 3m05s (mean 3m02s) ──
+	hypervolume  0.4123   +0.8 % over 20 gen  (stops below 0.5 %)
+	feasible     31 / 200 evaluated   45 kept   new non-dominated: 4 of 9
+	best         GDOP 1.31   HDOP 0.581   dV 0.209 km/s/yr   T 12
+	outcomes     ok 37   gaps 62   escapes 35 (41 sats)   failed 66
+	stop         min 30 ✓   hv window 0.8 % > 0.5 %   cap 42 / 300 (≈ 13 h)
+
+- The first line has the wall time of the generation and the mean time of
+  the generations since main.py started.
+- hypervolume: the hypervolume and its gain over the window. Before the
+  window is full, it gives the generation where it is full.
+- feasible: the feasible designs of the designs evaluated in this
+  generation, the feasible designs that CTAEA keeps (pop and da, as for the
+  hypervolume), and how many of their non-dominated objective vectors were
+  not in the front of the generation before.
+- best: the smallest value of each objective over the kept feasible
+  designs. Each value can come from a different design. "none feasible" if
+  there is no feasible design.
+- outcomes: the designs evaluated in this generation. Each design is in
+  one bucket only, so the counts add up to the evaluated designs:
+	ok       the propagation completed and nothing was missing (OK)
+	gaps     coverage gaps only (PARTIAL, reason coverage_gap)
+	escapes  one or more satellites without a closed orbit (PARTIAL,
+	         reason nan_dv). A design with gaps AND escapes is an escape.
+	         "(41 sats)" is the number of escaped satellites
+	failed   the propagation stopped (PROPAGATION_FAILED: surface_impact,
+	         orekit_error, frame_error)
+	bug      a Python error (shown only if there is one)
+- stop: each check of the stop rule (see "When the run stops"). ✓ shows a
+  check that is met. The time to the cap comes from the mean time of a
+  generation. With max_hours set, "time 2.1 / 6 h" shows the hours since
+  main.py started. When the run stops, a last line gives the reason.
+
+progress.jsonl has the same data on each line: gen_seconds,
+mean_gen_seconds, n_evaluated, n_feasible_evaluated, outcomes (ok, gaps,
+escapes, failed, bug), escaped_satellites, escapes_with_gaps,
+failed_reasons, best (gdop, hdop, dv, t; null if none feasible),
+n_nondominated, n_new_nondominated (null if not known, for example in the
+line of a resumed run that stops at once), limits (the upper end
+of the hypervolume box), window, hv_tol, min_generations, max_generations,
+max_hours and stop_state (each check: met or not). The lines of an older
+main.py have only the first six fields.
+
+progress.py draws the progress of a run as a PNG file. It needs matplotlib,
+in the dependency group "plot" (main.py does not need it):
+	$ uv run --group plot python progress.py generations
+	$ uv run --group plot python progress.py generations --output progress.png --watch 60
+
+The default output is <generations dir>/progress.png. --watch SECONDS draws
+the file again at that interval until Ctrl+C. The file is written to a
+temporary file first and then replaces the old one, so an image viewer
+never shows half a file. The four panels:
+
+	(a) the hypervolume, and below it the gain over the window in percent
+	    with the line of hv_tol. The run can stop when the gain is below
+	    that line, from min_generations (dotted line). A gain above the
+	    axis is drawn at its top with an open triangle.
+	(b) the feasible designs that CTAEA keeps, the feasible designs of
+	    each generation and the new non-dominated designs.
+	(c) the best feasible value of each objective, divided by its limit,
+	    so all four fit on one axis and 1 is at the limit. The legend gives
+	    the limits and their units.
+	(d) the outcomes of the evaluated designs of each generation (stacked
+	    bars), and below them the wall time of each generation.
+
+The title gives the folder, the last generation, its hypervolume and the
+state of the stop rule. A dashed grey line marks each --resume. When a
+generation has lines of several sessions, the last line is used. A
+--resume from an earlier generation file starts a new branch of the run,
+so the lines of the older sessions after that generation are not drawn. For the
+lines of an older main.py, the outcome counts come from evaluations.jsonl
+(the records of the last session of each generation), and panels (b) and
+(c) have only the values that the lines have.
 
 What each design costs
 ----------------------
@@ -212,7 +364,12 @@ delta v" below). Version 5 has the delta v from a least-squares fit over
 all the samples, and delta_v.harmonics in place of
 delta_v.window_max_fraction. Version 6 has simulation.duration_days in
 days in place of simulation.duration in seconds; the objectives are the
-same, so main.py converts a version 5 file when it reads it.
+same, so main.py converts a version 5 file when it reads it. Version 7 has
+the hypervolume stop rule in optimiser.termination (min_generations,
+window, hv_tol, max_generations, max_hours) in place of tol, n_skip and
+period. The objectives are the same, so main.py converts a version 6 (or
+5) file: it removes the old keys and uses the default values of the new
+keys (see "When the run stops").
 main.py does not read a settings.yaml of another version, so a run of
 version 3 or 4 cannot resume: start it
 again. For a run
@@ -356,15 +513,16 @@ Data files
 orekit-data.zip
 	Orekit data (time scales, Earth orientation, planetary ephemerides).
 
-data/grgm1200a_deg10.gfc
+data/grgm1200a_deg20.gfc, data/grgm1200a_deg10.gfc
 	Lunar gravity field GRGM1200A (Lemoine et al. 2014,
 	doi:10.1002/2014GL060027; NASA PDS data set GRAIL-L-LGRS-5-RDR-V1.0,
-	product gggrx_1200a_sha.tab), truncated to degree and order 10 and
-	converted to the ICGEM format with tools/sha_to_icgem.py. The header of
-	the file gives the source URL and the details of the conversion.
-	To make it again:
-	$ uv run python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg10.gfc \
-		--max-degree 10 --model-name GRGM1200A
+	product gggrx_1200a_sha.tab), truncated to degree and order 20 (used,
+	gravity.file_pattern) and 10 (the first run), and converted to the
+	ICGEM format with tools/sha_to_icgem.py. The first 66 coefficients of
+	the two files are the same. The header of each file gives the source
+	URL and the details of the conversion. To make the degree 20 file again:
+	$ uv run python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg20.gfc \
+		--max-degree 20 --model-name GRGM1200A
 
 Tests
 -----
@@ -372,12 +530,15 @@ From the repository folder:
 	$ uv run pytest
 The tests use fakes for Orekit and pymoo (tests/fakes/) and synthetic data,
 so they do not need a JVM. The tests that check the real data files of the
-repository (for example data/grgm1200a_deg10.gfc) are not part of the
+repository (for example data/grgm1200a_deg20.gfc) are not part of the
 default run. To run them:
 	$ uv run pytest -m shipped_data
 The tests that need the real Orekit and a JVM (marker "orekit") are not
 part of the default run either. To run them:
 	$ uv run pytest -m orekit
+The tests that draw a PNG with progress.py need matplotlib. They are
+skipped without it. To run them:
+	$ uv run --group plot pytest
 tests/test_golden.py compares the results of the simulation (with the fake
 Orekit) and of the optimiser problem bit for bit with the values in
 tests/golden/golden.json. Make that file again only on purpose, when a

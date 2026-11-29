@@ -41,12 +41,12 @@ def world(monkeypatch, tmp_path):
     archive.write_bytes(b"synthetic")
     gravity = tmp_path / "gravity"
     gravity.mkdir()
-    (gravity / "grgm1200a_deg10.gfc").write_text("synthetic\n")
+    (gravity / "grgm1200a_deg20.gfc").write_text("synthetic\n")
     world = install_fake_orekit(monkeypatch)
     orekit_setup.reset()
     orekit_setup.init_orekit("1g", data_file=str(archive),
                              gravity_dir=str(gravity),
-                             file_pattern="grgm1200a_deg10.gfc")
+                             file_pattern="grgm1200a_deg20.gfc")
     return world
 
 

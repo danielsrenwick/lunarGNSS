@@ -31,11 +31,18 @@ is installed) to check that this fake agrees with it.
        pymoo/termination/ftol.py                MultiObjectiveSpaceTermination
        pymoo/termination/robust.py              RobustTermination
 
+   pymoo/core/termination.py (Termination) is copied line for line.
+   pymoo/indicators/hv/__init__.py (Hypervolume) has the same call; the
+   fake calculates the exact volume by slices, in place of moocore.
+
    FakeCTAEA runs a few "generations" with the setup/has_next/next loop of
    pymoo/core/algorithm.py: each one draws synthetic designs between the
    bounds (as FloatRandomSampling does), applies the repair and evaluates
    the problem. It counts n_gen as pymoo 0.6 does: None before the first
-   generation, and the number of the NEXT generation after each one.
+   generation, and the number of the NEXT generation after each one. As
+   Algorithm._post_advance does, it calls termination.update(self) after
+   each generation, before n_gen is incremented, and has_next() is False
+   when the termination has stopped (or after max_gen generations).
 
 3. FakeRun and FakeResult, small picklable stand-ins for a pymoo algorithm
    object and the Result that its result() method returns. They are used to
@@ -317,6 +324,9 @@ class Problem:
 class FakeIndividual:
     def __init__(self, X):
         self.X = X
+        self.F = None
+        self.G = None
+        self.feas = None
 
 
 class FakePopulation(list):
@@ -326,8 +336,11 @@ class FakePopulation(list):
     def new(cls, X):
         return cls(FakeIndividual(x) for x in np.asarray(X))
 
-    def get(self, name):
-        return np.array([getattr(ind, name) for ind in self])
+    # as Population.get: one array for one name, a tuple for more names
+    def get(self, *names):
+        values = tuple(np.array([getattr(ind, name) for ind in self])
+                       for name in names)
+        return values[0] if len(names) == 1 else values
 
     def set(self, name, values):
         for ind, value in zip(self, values):
@@ -452,6 +465,82 @@ class MultiObjectiveSpaceTermination:
         self.kwargs = kwargs
 
 
+# ---------------------------------------------------------------------------
+# pymoo/core/termination.py (copied from pymoo 0.6.2, without the docstrings)
+# ---------------------------------------------------------------------------
+class Termination:
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.force_termination = False
+        self.perc = 0.0
+
+    def update(self, algorithm: object) -> float:
+        if self.force_termination:
+            progress = 1.0
+        else:
+            progress = self._update(algorithm)
+            assert progress >= 0.0, (
+                "Invalid progress was set by the TerminationCriterion."
+            )
+
+        self.perc = progress
+        return self.perc
+
+    def has_terminated(self) -> bool:
+        return self.perc >= 1.0
+
+    def do_continue(self) -> bool:
+        return not self.has_terminated()
+
+    def terminate(self) -> None:
+        self.force_termination = True
+
+    def _update(self, algorithm: object) -> float:
+        raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# pymoo/indicators/hv/__init__.py
+# ---------------------------------------------------------------------------
+def _exact_hypervolume(F, ref):
+    """The volume dominated by the rows of F and bounded by ref.
+
+    Slices along the last objective: between two values of it, the volume
+    is the (n - 1) dimensional volume of the points below the slice times
+    its height. Exact, and fast enough for the small sets of the tests.
+    """
+    F = F[np.all(F < ref, axis=1)]
+    if len(F) == 0:
+        return 0.0
+    if F.shape[1] == 1:
+        return float(ref[0] - F[:, 0].min())
+    F = F[np.argsort(F[:, -1], kind="stable")]
+    volume = 0.0
+    for k in range(len(F)):
+        top = F[k + 1, -1] if k + 1 < len(F) else ref[-1]
+        height = top - F[k, -1]
+        if height > 0:
+            volume += height * _exact_hypervolume(F[:k + 1, :-1], ref[:-1])
+    return float(volume)
+
+
+class Hypervolume:
+    """pymoo.indicators.hv.Hypervolume with a given reference point.
+
+    Only ref_point and norm_ref_point=False (no normalisation) are needed.
+    """
+
+    def __init__(self, ref_point=None, pf=None, nds=True,
+                 norm_ref_point=True, ideal=None, nadir=None, **kwargs):
+        assert ref_point is not None and not norm_ref_point
+        self.ref_point = np.asarray(ref_point, dtype=float)
+
+    def do(self, F):
+        F = np.atleast_2d(np.asarray(F, dtype=float))
+        return _exact_hypervolume(F, self.ref_point)
+
+
 class RobustTermination:
     """pymoo/termination/robust.py."""
 
@@ -513,6 +602,9 @@ class FakeCTAEA:
 
     def has_next(self):
         completed = 0 if self.n_iter is None else self.n_iter - 1
+        stopped = getattr(self.termination, "has_terminated", None)
+        if stopped is not None and stopped():
+            return False
         return completed < self.max_gen
 
     def next(self):
@@ -529,8 +621,14 @@ class FakeCTAEA:
         self.pop = pop
         self.X = pop.get("X")
         self.F, self.G = self.problem.evaluate(self.X)
+        pop.set("F", self.F)
+        pop.set("G", self.G)
+        pop.set("feas", np.all(np.asarray(self.G) <= 0.0, axis=1))
         self.is_initialized = True
-        # pymoo/core/algorithm.py: _post_advance increments n_iter last
+        # pymoo/core/algorithm.py: _post_advance updates the termination
+        # and then increments n_iter
+        if hasattr(self.termination, "update"):
+            self.termination.update(self)
         self.n_iter += 1
 
     def result(self):
@@ -554,6 +652,11 @@ def build_optimiser_modules():
         "pymoo": module("pymoo"),
         "pymoo.core": module("pymoo.core"),
         "pymoo.core.problem": module("pymoo.core.problem", Problem=Problem),
+        "pymoo.core.termination": module("pymoo.core.termination",
+                                         Termination=Termination),
+        "pymoo.indicators": module("pymoo.indicators"),
+        "pymoo.indicators.hv": module("pymoo.indicators.hv",
+                                      Hypervolume=Hypervolume),
         "pymoo.core.repair": module("pymoo.core.repair", Repair=Repair,
                                     NoRepair=NoRepair),
         "pymoo.core.decomposition": module("pymoo.core.decomposition",

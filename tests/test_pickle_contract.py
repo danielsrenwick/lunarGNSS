@@ -261,3 +261,58 @@ def test_coverage_gap_problem_runs_saves_and_loads(main_module, monkeypatch,
     loaded.next()
     assert main_module.completed_generations(loaded) == 2
     assert loaded.pop.get("G").shape[1] == 5
+
+
+def test_termination_is_saved_and_continues_after_load(main_module,
+                                                       tmp_path):
+    # main.HypervolumeTermination is saved with each generation. It is a
+    # class of the module main, it holds no file, and after a load its
+    # history goes on with the next generation
+    run = main_module.new_run()
+    run.next()
+    run.next()
+    path = main_module.save_generation(run, str(tmp_path))
+    names = _pickled_names(path)
+    assert ("main", "HypervolumeTermination") in names
+    assert not any(module == "__main__" for module, _ in names)
+
+    loaded = main_module.load_run(path)
+    assert type(loaded.termination) is main_module.HypervolumeTermination
+    assert loaded.termination.history == run.termination.history
+    assert [n for n, _ in loaded.termination.history] == [1, 2]
+    loaded.next()
+    assert [n for n, _ in loaded.termination.history] == [1, 2, 3]
+    # the same front as the run that was not stopped
+    run.next()
+    assert loaded.termination.history == run.termination.history
+
+
+def test_a_replaced_termination_takes_effect(main_module, tmp_path,
+                                             monkeypatch):
+    # --resume replaces algorithm.termination. pymoo reads it in
+    # has_next() and updates it after each generation (advance), so the
+    # new object stops the loaded run
+    import config
+    run = main_module.new_run()
+    run.next()
+    run.next()
+    path = main_module.save_generation(run, str(tmp_path))
+    monkeypatch.setattr(config.settings.optimiser.termination,
+                        "min_generations", 2)
+    monkeypatch.setattr(config.settings.optimiser.termination,
+                        "max_generations", 3)
+    loaded = main_module.load_run(path)
+    old = loaded.termination
+    new = main_module.replace_termination(loaded)
+    assert loaded.termination is new and new is not old
+    assert loaded.has_next()
+    loaded.next()
+    assert [n for n, _ in new.history] == [1, 2, 3]
+    assert old.history == run.termination.history
+    assert not loaded.has_next()
+    assert new.reason == "max_generations: 3 generations"
+    # a resume of the stopped run stops at once
+    path = main_module.save_generation(loaded, str(tmp_path))
+    again = main_module.load_run(path)
+    main_module.replace_termination(again)
+    assert not again.has_next()

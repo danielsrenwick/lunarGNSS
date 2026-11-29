@@ -37,17 +37,27 @@ def _satellite_limit_60(monkeypatch):
 
 
 class FakePool(object):
-    """Runs imap in this process and records how it was made and used."""
+    """A fake workers.SupervisedPool: runs imap in this process and records
+    how it was made and used."""
 
-    def __init__(self, processes, initializer=None, maxtasksperchild=None):
+    def __init__(self, context, processes, initializer=None,
+                 maxtasksperchild=None, retries=None, timeout=None,
+                 on_failure=None, log=None):
+        self.context = context
         self.processes = processes
         self.initializer = initializer
         self.maxtasksperchild = maxtasksperchild
+        self.retries = retries
+        self.timeout = timeout
+        self.on_failure = on_failure
+        self.log = log
+        context.pools.append(self)
         self.imap_calls = 0
         self.terminated = False
         self.joined = False
 
-    def imap(self, func, iterable, chunksize=1):
+    def imap(self, func, iterable, chunksize=1, labels=None):
+        self.labels = labels
         self.imap_calls += 1
         return (func(item) for item in iterable)
 
@@ -62,11 +72,6 @@ class FakeContext(object):
     def __init__(self, method):
         self.method = method
         self.pools = []
-
-    def Pool(self, *args, **kwargs):
-        pool = FakePool(*args, **kwargs)
-        self.pools.append(pool)
-        return pool
 
 
 @pytest.fixture
@@ -85,6 +90,7 @@ def main(monkeypatch):
     registered = []
     checks = []
     monkeypatch.setattr(module, "get_context", get_context)
+    monkeypatch.setattr(module.workers, "SupervisedPool", FakePool)
     monkeypatch.setattr(module, "atexit",
                         types.SimpleNamespace(register=registered.append))
     monkeypatch.setattr(module.orekit_setup, "check_data_files",
@@ -122,6 +128,8 @@ def test_names_used_by_saved_generations_exist(main):
     assert isinstance(main.iterationProblem, type)
     assert callable(main.poolHandler)
     assert issubclass(main.iterationProblem, fake_pymoo.Problem)
+    assert issubclass(main.HypervolumeTermination, fake_pymoo.Termination)
+    assert main.HypervolumeTermination.__module__ == "main"
 
 
 def test_import_starts_no_jvm_and_no_pool():
@@ -143,7 +151,8 @@ def test_no_unused_imports_or_module_level_jvm():
     """M5 and P3: the old unused imports and initVM() are gone."""
     with open(os.path.join(REPO, "main.py")) as handle:
         source = handle.read()
-    for text in ("import random", "import time", "from itertools",
+    # (import time is used again, by the clock of HypervolumeTermination)
+    for text in ("import random", "from itertools",
                  "import pandas", "initVM", "setup_orekit_curdir",
                  "from numpy import array"):
         assert text not in source
@@ -158,12 +167,12 @@ def test_problem_bounds_unchanged(main):
     assert (problem.n_eq_constr, problem.n_constr) == (0, 4)
     # the pymoo 0.4 keyword n_constr is not used any more
     assert "n_constr" not in problem.data
-    # s and p (columns 4 and 5) have bounds 0.5 wider than [3, 10], as the
+    # s and p (columns 4 and 5) have bounds 0.5 wider than [3, 12], as the
     # integer operators of pymoo 0.4 used; IntegerRepair limits them again
     np.testing.assert_array_equal(problem.xl,
-                                  [5000.0, 0.0, 0.0, 0.0, 2.5, 2.5, 0])
+                                  [3500.0, 0.0, 0.0, 0.0, 2.5, 2.5, 0])
     np.testing.assert_array_equal(problem.xu,
-                                  [30000.0, 0.5, 90.0, 360.0, 10.5, 10.5, 1])
+                                  [22000.0, 0.5, 90.0, 360.0, 12.5, 12.5, 1])
 
 
 def test_constraints_use_config(main, monkeypatch):
@@ -398,6 +407,10 @@ def test_pool_created_once_with_initializer_and_reused(main, monkeypatch):
     assert pool.processes == config.settings.parallel.cpus
     assert pool.initializer is main.orekit_setup.init_orekit
     assert pool.maxtasksperchild == config.settings.parallel.max_tasks_per_child
+    assert pool.retries == config.settings.parallel.retries
+    assert pool.on_failure is main.worker_failure
+    assert pool.log is main.pool_log
+    assert pool.context is main._test_contexts[0]
     assert main._test_contexts[0].method in ("forkserver", "spawn")
     # the data files are checked before any worker starts
     # with the paths of the settings, passed explicitly
@@ -425,6 +438,11 @@ def test_largest_designs_are_simulated_first(main, monkeypatch):
                                        8000.0]
     # the results are in the order of the designs
     assert [r.t for r in results] == [9, 20, 36, 20, 12]
+    # the log lines of the pool name each design by its row
+    pool, = [pool for c in main._test_contexts for pool in c.pools]
+    assert pool.labels == ["2 (36 satellites)", "1 (20 satellites)",
+                           "3 (20 satellites)", "4 (12 satellites)",
+                           "0 (9 satellites)"]
 
 
 def test_simulation_order(main):
@@ -446,6 +464,32 @@ def test_pool_size_from_argument_and_close(main, monkeypatch):
     assert main._pool is None
     # a second close does nothing
     main.close_pool()
+
+
+def test_pool_timeout_in_seconds(main, monkeypatch):
+    monkeypatch.setattr(config.settings.parallel, "timeout_minutes", None)
+    assert main.get_pool(2).timeout is None
+    main.close_pool()
+    monkeypatch.setattr(config.settings.parallel, "timeout_minutes", 2.5)
+    monkeypatch.setattr(config.settings.parallel, "retries", 0)
+    pool = main.get_pool(2)
+    assert pool.timeout == 150.0 and pool.retries == 0
+
+
+def test_worker_failure_is_an_infeasible_failed_design(main):
+    result = main.worker_failure([8000.0, 0.1, 50.0, 0.0, 4, 5, 0.5],
+                                 "the worker stopped (signal SIGSEGV), 3 times")
+    assert result.outcome == evaluation.Outcome.PROPAGATION_FAILED
+    assert result.reason == "worker_crash" and result.t == 20
+    assert result.message == "the worker stopped (signal SIGSEGV), 3 times"
+    assert evaluation.outcome_bucket(result.outcome, result.reason) == "failed"
+    # the design gets the penalty values, as each other failed design
+    assert evaluation.legacy_values(result, 1.0e6) == [1.0e6] * 4
+
+
+def test_pool_log_writes_to_stderr(main, capsys):
+    main.pool_log("design 3: the worker stopped (signal SIGSEGV)")
+    assert "design 3: the worker stopped" in capsys.readouterr().err
 
 
 def test_forkserver_preferred(main, monkeypatch):
@@ -561,20 +605,31 @@ def test_algorithm_settings_unchanged(main):
 
 def test_termination_settings(main):
     termination = main.build_termination()
-    assert isinstance(termination, fake_pymoo.RobustTermination)
-    assert termination.period == 30
-    inner = termination.termination
-    assert isinstance(inner, fake_pymoo.MultiObjectiveSpaceTermination)
-    assert (inner.tol, inner.n_skip, inner.only_feas) == (1e-3, 4, True)
+    assert isinstance(termination, main.HypervolumeTermination)
+    assert isinstance(termination, fake_pymoo.Termination)
+    assert (termination.min_generations, termination.window,
+            termination.hv_tol, termination.max_generations,
+            termination.max_hours) == (30, 20, 0.005, 300, None)
+    # the box: 0 to the limits of config.yaml, and T from 3 * 3 to the
+    # satellite limit (60 here, set by the fixture _satellite_limit_60)
+    np.testing.assert_array_equal(termination.lower, [0, 0, 0, 9])
+    np.testing.assert_array_equal(termination.upper, [10, 4, 1.5, 60])
+    assert termination.history == [] and termination.perc == 0.0
 
 
 def test_new_run_setup(main):
     run = main.new_run()
-    assert run.seed == 1
+    # optimiser.seed of config.yaml
+    assert run.seed == config.settings.optimiser.seed == 2
     assert isinstance(run.problem, main.iterationProblem)
-    assert isinstance(run.termination, fake_pymoo.RobustTermination)
+    assert isinstance(run.termination, main.HypervolumeTermination)
     assert run.n_gen is None
     assert main.completed_generations(run) == 0
+
+
+def test_new_run_takes_the_seed_from_the_settings(main, monkeypatch):
+    monkeypatch.setattr(config.settings.optimiser, "seed", 7)
+    assert main.new_run().seed == 7
 
 
 def test_integer_repair_rounds_only_s_and_p(main):
@@ -641,7 +696,7 @@ def test_main_creates_generations_dir_and_saves(main, monkeypatch, tmp_path):
     # F9: the folder is made, and one file per generation is saved
     assert sorted(os.listdir(str(target))) == [
         "evaluations.jsonl", "evolution_1.npy", "evolution_2.npy",
-        "settings.yaml"
+        "progress.jsonl", "settings.yaml"
     ]
     # one record for each evaluated design
     with open(os.path.join(str(target), "evaluations.jsonl")) as handle:
@@ -676,9 +731,21 @@ def test_main_prints_completed_generations(main, monkeypatch, tmp_path,
     fn, _ = fake_results()
     monkeypatch.setattr(main.analysis, "designEvaluation", fn)
     main.main(["--generations-dir", str(tmp_path)])
-    numbers = [line.strip() for line in capsys.readouterr().out.splitlines()
-               if line.strip()]
-    assert numbers == ["1", "2"]
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines()
+             if line.strip()]
+    # each generation prints its summary (main.format_summary), and no
+    # bare number of the generation follows it
+    heads = [line for line in lines if line.startswith("\u2500\u2500")]
+    assert [line.split()[1:3] for line in heads] == [["generation", "1"],
+                                                     ["generation", "2"]]
+    assert not any(line.isdigit() for line in lines)
+    labels = [line.split()[0] for line in lines if line not in heads]
+    assert labels == ["hypervolume", "feasible", "best", "outcomes",
+                      "stop"] * 2
+    # the fake designs are all OK: the outcome line counts them
+    outcomes = [line for line in lines if line.startswith("outcomes")]
+    assert outcomes[0].split()[1:3] == ["ok", str(
+        config.settings.optimiser.population_size)]
 
 
 def test_main_existing_dir_is_kept(main, monkeypatch, tmp_path):
@@ -708,7 +775,8 @@ def test_main_resume(main, monkeypatch, tmp_path):
     # the generation file has no stored settings (as in a run from before
     # the settings were stored), so none is copied
     assert sorted(os.listdir(str(out))) == [
-        "evaluations.jsonl", "evolution_3.npy", "evolution_4.npy"
+        "evaluations.jsonl", "evolution_3.npy", "evolution_4.npy",
+        "progress.jsonl"
     ]
     # main() asks pymoo for the algorithm also in a resumed run, so the
     # records have the generation number
@@ -818,13 +886,15 @@ def test_script_run_saves_files_that_name_module_main(tmp_path):
         "sys.modules.update(fake_pymoo.build_optimiser_modules())\n"
         "class Pool(object):\n"
         "    def __init__(self, *a, **k): pass\n"
-        "    def imap(self, f, items, chunksize=1):\n"
+        "    def imap(self, f, items, chunksize=1, labels=None):\n"
         "        return (f(i) for i in items)\n"
         "    def terminate(self): pass\n"
         "    def join(self): pass\n"
         "class Context(object):\n"
         "    Pool = Pool\n"
         "multiprocessing.get_context = lambda method: Context()\n"
+        "import workers\n"
+        "workers.SupervisedPool = lambda context, *a, **k: Pool()\n"
         "import analysis, orekit_setup\n"
         "import evaluation\n"
         "analysis.designEvaluation = lambda d, s, p: evaluation.EvalResult("
@@ -902,8 +972,7 @@ def test_real_pymoo_algorithm_settings(real_main):
     from pymoo.operators.crossover.sbx import SBX
     from pymoo.operators.mutation.pm import PM
     from pymoo.operators.sampling.rnd import FloatRandomSampling
-    from pymoo.termination.ftol import MultiObjectiveSpaceTermination
-    from pymoo.termination.robust import RobustTermination
+    from pymoo.core.termination import Termination
 
     algorithm = real_main.build_algorithm()
     assert isinstance(algorithm, CTAEA)
@@ -925,14 +994,8 @@ def test_real_pymoo_algorithm_settings(real_main):
     assert algorithm.mating.selection.func_comp is real_main.compare_parents
 
     termination = real_main.build_termination()
-    assert isinstance(termination, RobustTermination)
-    assert termination.history.size == 30
-    assert isinstance(termination.termination, MultiObjectiveSpaceTermination)
-    assert (termination.termination.tol,
-            termination.termination.n_skip) == (1e-3, 4)
-
-    problem = real_main.iterationProblem()
-    assert (problem.n_ieq_constr, problem.n_constr) == (4, 4)
+    assert isinstance(termination, real_main.HypervolumeTermination)
+    assert isinstance(termination, Termination)
 
 
 def test_real_pymoo_integer_repair(real_main):
@@ -949,10 +1012,10 @@ def test_real_pymoo_integer_repair(real_main):
                                   X[:, [0, 1, 2, 3, 6]])
 
 
-def test_integer_repair_keeps_the_widened_ends_inside_3_to_10(main):
+def test_integer_repair_keeps_the_widened_ends_inside_3_to_12(main):
     problem = main.iterationProblem()
     X = np.tile([20000.0, 0.1, 45.0, 90.0, 0.0, 0.0, 0.5], (6, 1))
-    X[:, 4] = [2.5, 2.9999, 3.4999, 9.5, 10.4999, 10.5]
+    X[:, 4] = [2.5, 2.9999, 3.4999, 11.5, 12.4999, 12.5]
     X[:, 5] = X[::-1, 4]
     pop = fake_pymoo.FakePopulation.new(X)
 
@@ -960,14 +1023,14 @@ def test_integer_repair_keeps_the_widened_ends_inside_3_to_10(main):
 
     # 2.5 is the lower end of the wider bounds: it must give 3, not 2
     np.testing.assert_array_equal(repaired[:, 4],
-                                  [3.0, 3.0, 3.0, 10.0, 10.0, 10.0])
+                                  [3.0, 3.0, 3.0, 12.0, 12.0, 12.0])
     np.testing.assert_array_equal(repaired[:, 5],
-                                  [10.0, 10.0, 10.0, 3.0, 3.0, 3.0])
+                                  [12.0, 12.0, 12.0, 3.0, 3.0, 3.0])
 
 
 def test_real_pymoo_sampling_gives_every_s_and_p_the_same_chance(real_main):
     # the initial population of a real run: sampling, then IntegerRepair.
-    # With the exact bounds [3, 10], 3 and 10 would get about half the
+    # With the exact bounds [3, 12], 3 and 12 would get about half the
     # share of the other values
     from pymoo.core.initialization import Initialization
     from pymoo.operators.sampling.rnd import FloatRandomSampling
@@ -979,11 +1042,11 @@ def test_real_pymoo_sampling_gives_every_s_and_p_the_same_chance(real_main):
 
     for column in (4, 5):
         values, counts = np.unique(X[:, column], return_counts=True)
-        np.testing.assert_array_equal(values, np.arange(3.0, 11.0))
+        np.testing.assert_array_equal(values, np.arange(3.0, 13.0))
         share = counts / counts.sum()
-        # 1/8 each, within 5 standard deviations of the sampling noise
-        assert np.all(np.abs(share - 1.0 / 8.0) < 5 * np.sqrt(
-            (1 / 8) * (7 / 8) / counts.sum())), share
+        # 1/10 each, within 5 standard deviations of the sampling noise
+        assert np.all(np.abs(share - 1.0 / 10.0) < 5 * np.sqrt(
+            (1 / 10) * (9 / 10) / counts.sum())), share
 
 
 def test_real_pymoo_run_save_load_and_resume(real_main, tmp_path):
@@ -1056,45 +1119,25 @@ def test_real_pymoo_run_optimisation_names_files(real_main, tmp_path):
     assert real_main.completed_generations(run) == 4
 
 
-class _StubOptimum(object):
-    """Stands in for algorithm.opt: get("feas", "F") as a Population."""
-
-    def __init__(self, F):
-        self.F = np.asarray(F, dtype=float)
-
-    def get(self, *names):
-        values = {"feas": np.ones(len(self.F), dtype=bool), "F": self.F}
-        return tuple(values[name] for name in names)
-
-
-def _updates_until_stop(termination, fronts):
-    for n, F in enumerate(fronts, start=1):
-        termination.update(types.SimpleNamespace(opt=_StubOptimum(F)))
-        if termination.has_terminated():
-            return n
-    return None
-
-
-def test_real_pymoo_termination_semantics(real_main):
-    """Checks the description of build_termination() in main.py."""
-    front = np.array([[0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 1.0, 0.0]])
-
-    # an optimum that does not change: the first change is calculated in
-    # the 6th generation (n_skip=4), and then 30 results of 1.0 are needed
-    assert _updates_until_stop(real_main.build_termination(),
-                               [front] * 100) == 35
-
-    # a large change in every generation: no stop
-    moving = [front * (1.0 + 0.1 * k) for k in range(100)]
-    assert _updates_until_stop(real_main.build_termination(), moving) is None
-
-    # a small drift (0.0004 of the range in each generation, less than
-    # tol): after the first result of 1.0 the optimum is compared with the
-    # same earlier optimum, so the change grows until it is more than tol,
-    # and the run does not stop (pymoo 0.4 compared each generation with
-    # the one before it and stopped)
-    drift = [front + 0.0004 * k for k in range(200)]
-    assert _updates_until_stop(real_main.build_termination(), drift) is None
+def test_real_pymoo_stops_with_the_hypervolume_rule(real_main, tmp_path,
+                                                    monkeypatch):
+    """The real CTAEA, run by run_optimisation, stops with
+    HypervolumeTermination at max_generations, and has_next() reads the
+    termination."""
+    monkeypatch.setattr(config.settings.optimiser.termination,
+                        "min_generations", 2)
+    monkeypatch.setattr(config.settings.optimiser.termination,
+                        "max_generations", 3)
+    run = real_main.new_run()
+    real_main.run_optimisation(run, str(tmp_path))
+    assert sorted(os.listdir(str(tmp_path))) == [
+        "evolution_1.npy", "evolution_2.npy", "evolution_3.npy"]
+    assert not run.has_next()
+    assert run.termination.reason.startswith("max_generations")
+    assert [n for n, _ in run.termination.history] == [1, 2, 3]
+    # the synthetic objectives give feasible designs, so the hypervolume
+    # is more than 0
+    assert all(0.0 < hv <= 1.0 for _, hv in run.termination.history)
 
 
 # ---------------------------------------------------------------------------
@@ -1238,8 +1281,10 @@ def test_parse_args_tells_which_options_were_given(main):
 
 
 def test_new_run_stores_its_settings(main, monkeypatch, tmp_path):
-    # main() reads config.yaml, which has a satellite limit of 60 and an
-    # apoapsis limit of 30000 km
+    # main() stores the shared settings, so they must be those of
+    # config.yaml: a satellite limit of 120 and an apoapsis limit of
+    # 30000 km (the fixture _satellite_limit_60 changed both)
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 120)
     monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
     recording_results(main, monkeypatch)
     target = tmp_path / "run"
@@ -1285,8 +1330,10 @@ def remove_generations(folder):
 
 def test_new_run_in_a_folder_of_the_same_settings(main, monkeypatch,
                                                   tmp_path):
-    # main() reads config.yaml, which has a satellite limit of 60 and an
-    # apoapsis limit of 30000 km
+    # main() stores the shared settings, so they must be those of
+    # config.yaml: a satellite limit of 120 and an apoapsis limit of
+    # 30000 km (the fixture _satellite_limit_60 changed both)
+    monkeypatch.setattr(config.settings.constraints, "max_satellites", 120)
     monkeypatch.setattr(config.settings.constraints, "max_apoapsis", 30000.0)
     # a folder with the same settings and no saved generation (a run that
     # stopped in its first generation) can take a new run
@@ -1391,6 +1438,25 @@ def test_resume_uses_the_stored_settings(main, monkeypatch, tmp_path,
         config.read_settings(config.DEFAULT_CONFIG_FILE).parallel.cpus) in err
 
 
+def test_resume_takes_the_pool_limits_from_the_settings_file(
+        main, monkeypatch, tmp_path, capsys):
+    folder = stored_run(main, monkeypatch, tmp_path,
+                        {"parallel.retries": 5,
+                         "parallel.timeout_minutes": 30.0})
+    capsys.readouterr()
+    live = settings_file(tmp_path / "live.yaml",
+                         {"parallel.retries": 1,
+                          "parallel.timeout_minutes": 2.0})
+    main.main(["--config", live, "--resume",
+               str(folder / "evolution_1.npy")])
+    pool, = [pool for c in main._test_contexts for pool in c.pools]
+    # the retries and the timeout of this session, not of the stored run
+    assert pool.retries == 1 and pool.timeout == 120.0
+    err = capsys.readouterr().err
+    assert "parallel.retries" not in err
+    assert "parallel.timeout_minutes" not in err
+
+
 def test_resume_prints_only_the_keys_that_differ(main, monkeypatch,
                                                 tmp_path, capsys):
     folder = stored_run(main, monkeypatch, tmp_path, {})
@@ -1449,7 +1515,8 @@ def test_resume_options_on_the_command_line_win(main, monkeypatch, tmp_path):
     # the settings go with the run to the new folder, with the new folder
     # as optimiser.generations_dir
     assert sorted(os.listdir(str(out))) == [
-        "evaluations.jsonl", "evolution_2.npy", "settings.yaml"]
+        "evaluations.jsonl", "evolution_2.npy", "progress.jsonl",
+        "settings.yaml"]
     old = config.read_settings(str(folder / "settings.yaml"))
     new = config.read_settings(str(out / "settings.yaml"))
     assert config.diff_settings(old, new) == [
@@ -1648,3 +1715,97 @@ def test_problem_with_the_default_constraints(main, monkeypatch):
     assert out["G"].shape == (2, 4)
     np.testing.assert_allclose(out["G"][:, 3], [25000 / 30000 - 1, 1.0])
     assert (out["G"][0] <= 0).all() and out["G"][1, 3] > 0
+
+
+# ---------------------------------------------------------------------------
+# the stop rule in main() (HypervolumeTermination) and --resume
+# ---------------------------------------------------------------------------
+def progress_lines(folder):
+    with open(os.path.join(str(folder), "progress.jsonl")) as handle:
+        return [json.loads(line) for line in handle]
+
+
+def test_main_stops_with_the_termination_and_a_resume_stops_at_once(
+        main, monkeypatch, tmp_path, capsys):
+    # the fake CTAEA could go on for 10 generations; the termination
+    # (max_generations 3 in the settings file) stops it after 3
+    monkeypatch.setattr(fake_pymoo.FakeCTAEA, "max_gen", 10)
+    fn, calls = fake_results()
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
+    folder = tmp_path / "run"
+    first = settings_file(tmp_path / "first.yaml", {
+        "optimiser.termination.min_generations": 2,
+        "optimiser.termination.max_generations": 3})
+    run = main.main(["--config", first, "--generations-dir", str(folder)])
+    assert main.completed_generations(run) == 3
+    assert not run.has_next()
+    lines = progress_lines(folder)
+    assert [line["generation"] for line in lines] == [1, 2, 3]
+    assert [line["reason"] for line in lines] == [
+        None, None, "max_generations: 3 generations"]
+    # the session is that of the evaluation records of the same call
+    with open(str(folder / "evaluations.jsonl")) as handle:
+        sessions = {json.loads(line)["session"] for line in handle}
+    assert {line["session"] for line in lines} == sessions
+    assert main._progressLog is None
+
+    # --resume of the stopped run: the same reason, no pool, no design
+    start_from_defaults()
+    del main._test_contexts[:]
+    del calls[:]
+    capsys.readouterr()
+    resumed = main.main(["--resume", str(folder / "evolution_3.npy")])
+    assert calls == [] and main._test_contexts == []
+    assert isinstance(resumed.termination, main.HypervolumeTermination)
+    assert resumed.termination.reason == "max_generations: 3 generations"
+    out = capsys.readouterr().out
+    assert "The run has stopped: max_generations: 3 generations" in out
+    lines = progress_lines(folder)
+    assert len(lines) == 4
+    assert lines[3]["generation"] == 3
+    assert lines[3]["reason"] == "max_generations: 3 generations"
+    assert lines[3]["session"] not in sessions
+    assert sorted(name for name in os.listdir(str(folder))
+                  if name.endswith(".npy")) == [
+        "evolution_1.npy", "evolution_2.npy", "evolution_3.npy"]
+
+
+def test_resume_replaces_an_old_termination(main, monkeypatch, tmp_path):
+    # a run saved with the termination of the old rule continues with the
+    # hypervolume rule of the settings
+    fn, calls = fake_results()
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
+    run = main.new_run()
+    run.max_gen = 3
+    run.next()
+    run.next()
+    run.termination = fake_pymoo.RobustTermination(
+        fake_pymoo.MultiObjectiveSpaceTermination(tol=1e-3, n_skip=4))
+    path = main.save_generation(run, str(tmp_path))
+    del calls[:]
+    resumed = main.main(["--resume", path, "--generations-dir",
+                         str(tmp_path)])
+    assert isinstance(resumed.termination, main.HypervolumeTermination)
+    # the window starts again at the loaded generation
+    assert [n for n, _ in resumed.termination.history] == [2, 3]
+    assert main.completed_generations(resumed) == 3
+    assert len(calls) == run.pop_size
+    lines = progress_lines(tmp_path)
+    assert [line["generation"] for line in lines] == [3]
+
+
+def test_resume_keeps_the_history_of_a_saved_termination(main, monkeypatch,
+                                                         tmp_path):
+    fn, _ = fake_results()
+    monkeypatch.setattr(main.analysis, "designEvaluation", fn)
+    run = main.new_run()
+    run.max_gen = 4
+    run.next()
+    run.next()
+    saved = list(run.termination.history)
+    assert [n for n, _ in saved] == [1, 2]
+    path = main.save_generation(run, str(tmp_path))
+    resumed = main.main(["--resume", path, "--generations-dir",
+                         str(tmp_path)])
+    assert resumed.termination.history[:2] == saved
+    assert [n for n, _ in resumed.termination.history] == [1, 2, 3, 4]

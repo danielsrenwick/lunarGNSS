@@ -37,7 +37,7 @@ def world(monkeypatch, tmp_path):
     archive.write_bytes(b"synthetic")
     gravity = tmp_path / "gravity"
     gravity.mkdir()
-    (gravity / "grgm1200a_deg10.gfc").write_text("synthetic\n")
+    (gravity / "grgm1200a_deg20.gfc").write_text("synthetic\n")
     monkeypatch.setattr(config.settings.orekit, "data_file", str(archive))
     monkeypatch.setattr(config.settings.gravity, "data_dir", str(gravity))
     # 6 hours keeps the pure Python fake fast
