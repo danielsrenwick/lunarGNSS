@@ -1,0 +1,88 @@
+# The settings of one optimisation run, written by main.py when
+# the run started. main.py --resume uses these values, not
+# the values of config.yaml.
+# source: /home/daniel/Code/lunarGNSS/config.yaml
+schema_version: 7
+simulation:
+  step_size: 900.0
+  duration_days: 54.643
+  initial_date: 2021-01-01 23:30:00+00:00
+  propagation_chunk_samples: 96
+  points: 500
+  min_elevation_deg: 10.0
+  station_altitude: 0.0
+moon:
+  flattening: 0.0012
+delta_v:
+  harmonics: 2
+satellite:
+  mass: 24.0
+  srp: true
+  srp_area: 0.1084
+  srp_cr: 1.8
+integrator:
+  position_tolerance: 1.0
+  min_step: 0.001
+  max_step: 900.0
+events:
+  eclipse_max_check: 900.0
+  eclipse_threshold: 0.001
+  eclipse_max_iterations: 100
+  crash_min_check: 1.0
+  crash_threshold: 0.001
+gravity:
+  degree: 20
+  order: 20
+  data_dir: /home/daniel/Code/lunarGNSS/data
+  file_pattern: ^grgm1200a_deg20\.gfc$
+orekit:
+  data_file: /home/daniel/Code/lunarGNSS/orekit-data.zip
+  jvm_max_heap: 2048m
+constraints:
+  penalty: 1000000.0
+  max_satellites: 120
+  max_gdop: 10.0
+  max_hdop: 4.0
+  max_dv_per_year: 1.5
+  max_coverage_gap: null
+  max_apoapsis: 30000.0
+optimiser:
+  population_size: 200
+  seed: 2
+  reference_directions:
+    method: energy
+    seed: 1
+  bounds:
+    a: [3500.0, 22000.0]
+    e: [0.0, 0.5]
+    i: [0.0, 90.0]
+    aop: [0.0, 360.0]
+    s: [3, 12]
+    p: [3, 12]
+    f: [0.0, 1.0]
+  integer_margin: 0.5
+  crossover:
+    prob: 0.9
+    eta: 5.0
+    n_offsprings: 2
+  mutation:
+    prob: 1.0
+    eta: 10.0
+  termination:
+    min_generations: 30
+    window: 20
+    hv_tol: 0.005
+    max_generations: 300
+    max_hours: null
+  generations_dir: /home/daniel/Code/lunarGNSS/generations
+parallel:
+  cpus: 16
+  max_tasks_per_child: null
+  retries: 2
+  timeout_minutes: null
+results:
+  first_generation: 6
+  max_dv_per_year: 1.0
+  weights: [0.25, 0.25, 0.25, 0.25]
+  theta: 0.5
+  output: /home/daniel/Code/lunarGNSS/results/results.csv

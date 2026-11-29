@@ -1,0 +1,78 @@
+# Project settings for the lunar GNSS constellation optimiser.
+#
+# uv manages the packages of this project:
+#   uv sync                    makes .venv/ with the locked versions (uv.lock)
+#   uv run python main.py      runs the optimisation in that environment
+#   uv run pytest              runs the tests
+# See the README for the other commands.
+#
+# This is a flat folder of scripts, not an installable package, so uv only
+# installs the dependencies ([tool.uv] package = false).
+#
+# The lower bounds are the versions the code was tested with. uv.lock pins
+# the exact versions; "uv lock --upgrade" moves them to the latest releases
+# that meet these bounds.
+#   - Orekit comes from orekit-jpype (Orekit 13 through JPype), and jdk4py
+#     installs the Java runtime that it needs, so no separate Java
+#     installation is needed
+#   - pymoo 0.6 is the API used by main.py and dataPrep.py (pymoo.core,
+#     pymoo.algorithms.moo); it is not compatible with 0.4 or 0.5
+
+[project]
+name = "lunargnss"
+version = "0.2.0"
+description = "Optimises Walker constellations around the Moon for navigation (GDOP, HDOP, station-keeping delta v) with Orekit and pymoo"
+readme = { file = "README", content-type = "text/plain" }
+requires-python = ">=3.14"
+dependencies = [
+    # Orekit 13 through JPype
+    "orekit-jpype>=13.1.9,<14",
+    # the Java runtime for JPype (orekit_setup.py sets JAVA_HOME to it)
+    "jdk4py>=25",
+    "numpy>=2.5",
+    "scipy>=1.18",
+    "pandas>=3.1",
+    "tqdm>=4.70",
+    "pymoo>=0.6.2,<0.7",
+    # config.py reads config.yaml (pyyaml) and validates it (pydantic 2)
+    "pydantic>=2.14,<3",
+    "pyyaml>=6.0",
+]
+
+[dependency-groups]
+# installed by "uv sync" and "uv run" by default
+dev = [
+    "pytest>=9.2",
+    # used directly by tests/test_environment.py
+    "packaging>=26",
+]
+# for results/resultsPlotting.ipynb:
+#   uv sync --group notebook
+#   uv run --group notebook jupyter notebook results/resultsPlotting.ipynb
+notebook = [
+    "jupyter>=1.1",
+    "matplotlib>=3.11",
+]
+# for progress.py (the PNG of the progress of a run):
+#   uv run --group plot python progress.py generations
+# main.py and its worker processes do not need it
+plot = [
+    "matplotlib>=3.11",
+]
+
+[tool.uv]
+# a folder of scripts, not a package: install the dependencies only
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# the default run uses only synthetic data and fakes. The tests marked
+# shipped_data check the real data files in the repository (for example the
+# lunar gravity field in data/); run them with:  uv run pytest -m shipped_data
+# The tests marked orekit need the real Orekit and a JVM; run them with:
+#   uv run pytest -m orekit
+markers = [
+    "shipped_data: checks a real data file of the repository (not synthetic data)",
+    "orekit: needs the real Orekit and a JVM (not the fake Orekit)",
+]
+addopts = "-m \"not shipped_data and not orekit\""

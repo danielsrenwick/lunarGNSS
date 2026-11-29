@@ -1,17 +1,547 @@
-Steps to run the simulation:
+Lunar GNSS constellation optimiser
+==================================
 
-1. Install anaconda following the appropriate steps for your OS
-2. Add the conda-forge channel to your installation:
-	$ conda config --add channels conda-forge
-	$ conda config --set channel_priority strict
-3. Create a fresh Python 3 anaconda env called lunarGNSS and activate it:
-	$ conda create -n lunarGNSS
-	$ conda activate lunarGNSS
-4. Install the necessary conda packages:
-	$ conda install orekit numpy pandas plotly tqdm
-5. Install pymoo using pip:
-	$ pip install -U pymoo
-6. Due to a current bug within pymoo, scipy needs to be reverted to a previous version:
-	$ conda install scipy=1.6.3
+Optimises Walker constellations around the Moon for navigation (GDOP, HDOP,
+station-keeping delta v and number of satellites) with Orekit and pymoo.
+All settings (simulation, satellite, integrator, constraints, ranges of the
+design variables, optimiser, worker pool, post-processing) are in
+config.yaml. See "Settings" below.
 
-Read the comments in main.py which will instruct you on how to operate the scripts
+WARNING: old results
+--------------------
+The files in results/ and generationsOld/ were made BEFORE the fixes on this
+branch. Those runs used the Earth gravity field (EIGEN-6S) around the Moon,
+had no 10 deg elevation mask, and had other errors (DOP of 0 on failure,
+fixed-step integrator, plane change from inclination only, true instead of
+mean anomaly phasing, per-generation normalisation in dataPrep.py).
+Do not use those numbers. Run the optimisation again to regenerate them.
+The old generation files were written by pymoo 0.4, which this version no
+longer uses; pymoo 0.6 cannot load them, and main.py --resume and
+dataPrep.py stop with a clear error if you give them one.
+
+Install
+-------
+1. Install uv (https://docs.astral.sh/uv/).
+2. From the repository folder, make the environment:
+	$ uv sync
+   This makes the folder .venv/ with Python 3.14 (.python-version) and the
+   exact versions in uv.lock. If Python 3.14 is not installed, uv downloads
+   it. "uv sync" also installs pytest (dependency group "dev").
+3. Put "uv run" before each command (see below), or activate .venv/.
+
+Orekit comes from orekit-jpype (Orekit 13, through JPype), and uv also
+installs jdk4py, a Java runtime, so you do not have to install Java.
+orekit_setup.py points JAVA_HOME at that runtime when Orekit starts.
+jdk4py and all the other packages have ready-made builds (wheels) for
+Linux (x86_64, aarch64), macOS (Apple Silicon, Intel) and Windows (x86_64),
+so no compiler is needed.
+
+Versions (see uv.lock for the exact ones): Python 3.14, orekit-jpype 13.1,
+jdk4py 25, pymoo 0.6, numpy 2.5, scipy 1.18, pandas 3.1, tqdm, pytest 9.
+To move to newer releases within the bounds in pyproject.toml:
+	$ uv lock --upgrade
+	$ uv sync
+	$ uv run pytest
+and commit uv.lock. After a change to the dependencies in pyproject.toml,
+run "uv lock" and "uv sync" again and commit uv.lock.
+
+For progress.py, the PNG of the progress of a run (optional, see "Watch
+the progress"):
+	$ uv sync --group plot
+
+For the notebook results/resultsPlotting.ipynb (optional):
+	$ uv sync --group notebook
+	$ uv run --group notebook jupyter notebook results/resultsPlotting.ipynb
+
+Run the optimisation
+--------------------
+From the repository folder:
+	$ uv run python main.py [--config FILE] [--resume FILE] [--generations-dir DIR] [--cpus N]
+
+	--config FILE          settings file (default: config.yaml)
+	--resume FILE          continue from a saved generation file
+	                       (for example generations/evolution_120.npy)
+	--generations-dir DIR  folder for the saved generations
+	                       (default: optimiser.generations_dir, or with
+	                       --resume the folder of FILE; made if it does
+	                       not exist)
+	--cpus N               number of worker processes (default: parallel.cpus,
+	                       of the stored settings with --resume)
+
+Each worker runs its own JVM; the heap of each JVM is limited by
+orekit.jvm_max_heap. One file evolution_N.npy is saved per generation. Stop
+the run with Ctrl+C at any time and continue later with --resume.
+
+Each evaluated design also adds one JSON line to
+<generations dir>/evaluations.jsonl. The line has the session of main.py
+that wrote it, the generation number, the design vector, the outcome (OK,
+PARTIAL, PROPAGATION_FAILED or BUG), a short reason, the four objectives and the raw measurements:
+the fraction of DOP samples with a coverage gap, the GDOP and HDOP
+statistics of the covered samples, the delta v of each satellite, and the
+smallest and largest radius of each satellite. NaN is written as null.
+With constraints.max_coverage_gap null, the objectives and constraints that
+the optimiser gets are the same as before (evaluation.encode; see
+"Coverage gaps").
+
+A Python error in the simulation of a design is a bug in the program, not
+a failed design. The run then stops with EvaluationBugError and the
+traceback, before it saves that generation. Correct the error and continue
+with --resume from the last saved generation; that generation is then
+evaluated again, and its new records have a new session. A Java (Orekit) error or a crash into the Moon is a
+failed design and gets the penalty, as before.
+
+A JVM can crash (a SIGSEGV in JPype writes hs_err_pid*.log), and then its
+worker process stops. The pool (workers.SupervisedPool) starts a new
+worker and sends the design again, ahead of the others, and prints one
+line such as "design 16 (63 satellites): the worker stopped (signal
+SIGABRT); it is sent again (retry 1 of 2)". The number is the row of the
+design in the generation. A design whose worker stops more than
+parallel.retries times (default 2) is a failed design with the reason
+worker_crash, and the run continues. parallel.timeout_minutes (default
+null, no limit) stops a design that takes too long in the same way. A
+worker that is not ready 10 minutes after its start is stopped too. If 3
+workers in sequence stop before they are ready, the run stops with
+workers.WorkerError. With --resume, parallel.retries and
+parallel.timeout_minutes come from the settings file of the session (the
+--config file or config.yaml), not from the stored run.
+
+Set parallel.cpus (or --cpus) to the number of physical CPU cores. Hardware
+threads beyond that give no gain: on an 8 core, 16 thread CPU, 8, 16 and 24
+workers simulated the same number of designs per minute.
+
+When the run stops
+------------------
+main.py stops the run when the front of the feasible designs does not
+improve (main.HypervolumeTermination, optimiser.termination of
+config.yaml). After each generation it calculates the hypervolume of the
+feasible designs that CTAEA keeps (its two archives, pop and da). The box
+of the hypervolume is fixed:
+
+	        GDOP      HDOP      dV (km/s per year)  T
+	lower   0         0         0                   s * p of the lower bounds (9)
+	upper   max_gdop  max_hdop  max_dv_per_year     max_satellites, or s * p of
+	                                                the upper bounds (100) if null
+
+Each objective is scaled to 0..1 in the box, and the reference point is 1
+in each objective, so the hypervolume is from 0 to 1. A feasible design
+satisfies the limits, so it is in the box. A design on the upper end of
+the box adds no volume. With no feasible design, the hypervolume is 0.
+algorithm.opt is not used: when CTAEA has fewer feasible designs than the
+population size, opt also has infeasible designs, and an infeasible design
+can hide a feasible one.
+
+The run stops at the first of these:
+
+- from generation min_generations (30), the relative gain of the
+  hypervolume over the last window (20) generations, (now - before) / now,
+  is less than hv_tol (0.005). A hypervolume that becomes smaller also
+  stops the run. With a hypervolume of 0 this check does not stop the run.
+- generation max_generations (300).
+- max_hours hours (null: no limit) since main.py started. The clock starts
+  again on --resume.
+
+Each generation adds one JSON line to <generations dir>/progress.jsonl:
+the session (as in evaluations.jsonl), the generation, the hypervolume
+(hv), the gain over the window (null until the window has a value), the
+number of different feasible objective vectors (n_feasible) and the reason
+for the stop (null while the run continues). The line also has the data of
+the progress display (see "Watch the progress").
+
+The old rule (tol, n_skip, period) almost never stopped: the change of the
+front had to stay at 1e-3 of its range or less for 30 generations in
+sequence. A settings file with tol, n_skip or period gives an error that
+names the new keys.
+
+--resume continues with the rule of the stored settings. The termination
+saved in the generation file is replaced. Its hypervolume history is kept
+if it is a HypervolumeTermination with the same box. A run from before this
+rule has no history, so the window fills again after the resume. A run
+that has already stopped (for example at max_generations) stops at once
+with the same reason, before it starts the workers or simulates a design.
+
+Watch the progress
+------------------
+While a generation runs, the progress bar shows the outcomes of the
+designs so far after the ETA:
+	45%|####5     | 9/20 [00:03<00:03, 2.84it/s, failed=0, gaps=3, escapes=1, lost_sats=2]
+lost_sats is the number of escaped satellites (satellites without a closed
+orbit at the end). bug=N is added if a design gives a Python error.
+
+After each generation, main.py prints a summary:
+	── generation 42 ──────────────────────── 3m05s (mean 3m02s) ──
+	hypervolume  0.4123   +0.8 % over 20 gen  (stops below 0.5 %)
+	feasible     31 / 200 evaluated   45 kept   new non-dominated: 4 of 9
+	best         GDOP 1.31   HDOP 0.581   dV 0.209 km/s/yr   T 12
+	outcomes     ok 37   gaps 62   escapes 35 (41 sats)   failed 66
+	stop         min 30 ✓   hv window 0.8 % > 0.5 %   cap 42 / 300 (≈ 13 h)
+
+- The first line has the wall time of the generation and the mean time of
+  the generations since main.py started.
+- hypervolume: the hypervolume and its gain over the window. Before the
+  window is full, it gives the generation where it is full.
+- feasible: the feasible designs of the designs evaluated in this
+  generation, the feasible designs that CTAEA keeps (pop and da, as for the
+  hypervolume), and how many of their non-dominated objective vectors were
+  not in the front of the generation before.
+- best: the smallest value of each objective over the kept feasible
+  designs. Each value can come from a different design. "none feasible" if
+  there is no feasible design.
+- outcomes: the designs evaluated in this generation. Each design is in
+  one bucket only, so the counts add up to the evaluated designs:
+	ok       the propagation completed and nothing was missing (OK)
+	gaps     coverage gaps only (PARTIAL, reason coverage_gap)
+	escapes  one or more satellites without a closed orbit (PARTIAL,
+	         reason nan_dv). A design with gaps AND escapes is an escape.
+	         "(41 sats)" is the number of escaped satellites
+	failed   the propagation stopped (PROPAGATION_FAILED: surface_impact,
+	         orekit_error, frame_error)
+	bug      a Python error (shown only if there is one)
+- stop: each check of the stop rule (see "When the run stops"). ✓ shows a
+  check that is met. The time to the cap comes from the mean time of a
+  generation. With max_hours set, "time 2.1 / 6 h" shows the hours since
+  main.py started. When the run stops, a last line gives the reason.
+
+progress.jsonl has the same data on each line: gen_seconds,
+mean_gen_seconds, n_evaluated, n_feasible_evaluated, outcomes (ok, gaps,
+escapes, failed, bug), escaped_satellites, escapes_with_gaps,
+failed_reasons, best (gdop, hdop, dv, t; null if none feasible),
+n_nondominated, n_new_nondominated (null if not known, for example in the
+line of a resumed run that stops at once), limits (the upper end
+of the hypervolume box), window, hv_tol, min_generations, max_generations,
+max_hours and stop_state (each check: met or not). The lines of an older
+main.py have only the first six fields.
+
+progress.py draws the progress of a run as a PNG file. It needs matplotlib,
+in the dependency group "plot" (main.py does not need it):
+	$ uv run --group plot python progress.py generations
+	$ uv run --group plot python progress.py generations --output progress.png --watch 60
+
+The default output is <generations dir>/progress.png. --watch SECONDS draws
+the file again at that interval until Ctrl+C. The file is written to a
+temporary file first and then replaces the old one, so an image viewer
+never shows half a file. The four panels:
+
+	(a) the hypervolume, and below it the gain over the window in percent
+	    with the line of hv_tol. The run can stop when the gain is below
+	    that line, from min_generations (dotted line). A gain above the
+	    axis is drawn at its top with an open triangle.
+	(b) the feasible designs that CTAEA keeps, the feasible designs of
+	    each generation and the new non-dominated designs.
+	(c) the best feasible value of each objective, divided by its limit,
+	    so all four fit on one axis and 1 is at the limit. The legend gives
+	    the limits and their units.
+	(d) the outcomes of the evaluated designs of each generation (stacked
+	    bars), and below them the wall time of each generation.
+
+The title gives the folder, the last generation, its hypervolume and the
+state of the stop rule. A dashed grey line marks each --resume. When a
+generation has lines of several sessions, the last line is used. A
+--resume from an earlier generation file starts a new branch of the run,
+so the lines of the older sessions after that generation are not drawn. For the
+lines of an older main.py, the outcome counts come from evaluations.jsonl
+(the records of the last session of each generation), and panels (b) and
+(c) have only the values that the lines have.
+
+What each design costs
+----------------------
+- Every design is simulated, whatever its number of satellites. (Earlier
+  runs did not simulate a design with more than 60 satellites and gave it
+  the penalty.) constraints.max_satellites is 60 by default: a larger
+  design violates constraint g1 = satellites - max_satellites, but it has
+  its real GDOP, HDOP and delta v. With null there is no limit, and a
+  design with many satellites can be feasible; the number of satellites
+  is still the 4th objective, so the optimiser prefers fewer. A large design is the slowest to simulate, so the workers get
+  the designs with the most satellites first (main.simulation_order).
+- constraints.max_apoapsis (default 30000.0 km) limits the apoapsis radius
+  a * (1 + e) with the constraint a * (1 + e) / max_apoapsis - 1. The
+  Hill sphere of the Moon has a radius of about 60,000 km. Above about
+  half of it, the pull of the Earth makes most orbits fail or escape: in a
+  run of 200 designs, no design below 25,000 km failed, 2 of 40 from
+  25,000 to 35,000 km failed, and 64 of 102 above 35,000 km failed. A
+  design above the limit is simulated all the same (no special case), so
+  CTAEA sees its real values. null removes the limit, as in the original
+  problem.
+- The simulated time of each design is simulation.duration_days, in days
+  (default 14; one sidereal month is about 27.3 days). The code converts
+  it to seconds (config.Simulation.duration). The DOP sample times are 0,
+  step_size, ... seconds below that time, the propagation chunks and the
+  delta v fit follow from them, and the cost of a design grows linearly
+  with the duration. It must be at least 2 * step_size. A stored settings
+  file of version 5 has simulation.duration in seconds; it is converted
+  when it is read, so such a run can resume.
+- Each satellite is propagated one day at a time (all the satellites go
+  through a day before the next day starts), so a crash into the Moon stops
+  the design early. The states at the 900 s sample times come from the
+  ephemeris of each propagation (dense output), so the integrator does not
+  restart at each sample time.
+- Force models: lunar gravity field GRGM1200A 10x10, Earth and Sun point
+  masses, and solar radiation pressure with the conical shadow of a
+  spherical Moon. General relativity is not modelled: it changed the
+  objectives by less than 1e-9. An event detector stops a satellite that
+  goes below the lunar radius (orekit_setup.make_crash_detector).
+- The satellite (section satellite of config.yaml) is a 12U CubeSat of
+  24 kg, 226.3 x 226.3 x 366.0 mm, without deployable solar panels. The
+  solar radiation pressure uses one area for every attitude: one quarter
+  of the surface of the box, 0.1084 m^2 (the mean projected area at a
+  random attitude). Earlier runs used a 250 kg satellite of 3.92 m^2.
+  satellite.srp: false leaves the solar radiation pressure out. In a real
+  Orekit run of 40 designs, this changed the objectives by a median of
+  1e-5 to 1e-4 (at most 1.6 %), gave the same failed designs, and took
+  27 % less time.
+- Two Orekit settings made the propagation 3.7 times faster with the same
+  results: the attitude is aligned with the orbit frame (the default
+  attitude needed a Moon to Earth frame transform for every state), and
+  the eclipse boundaries are checked every events.eclipse_max_check
+  seconds to events.eclipse_threshold (the Orekit defaults, 60 s and
+  1e-7 s, used half of the time).
+- The DOP uses matrix products over all the surface points (dop.py).
+- analysis.constellationAnalysis has three steps. orekit_tracks.py makes
+  the Orekit propagators (build_tracks). simulation.py moves them through
+  the sample dates (propagate_constellation) and calculates the
+  objectives and the raw measurements (measure). simulation.py uses only numpy, so its tests use
+  scripted tracks (tests/fakes/fake_tracks.py) and do not need Orekit.
+
+Settings
+--------
+config.yaml holds every setting, with a comment for each. config.py reads
+it when Python first imports "config" and checks each value with pydantic:
+an unknown key, a missing key, a wrong type or a value out of range stops
+the program with an error that names the setting. A relative path in the
+file is relative to the folder of the file.
+
+To use another settings file, copy config.yaml, change it, and give it with
+--config FILE (main.py and dataPrep.py), or set the environment variable
+LUNARGNSS_CONFIG to its path. The worker processes read the same file.
+
+Coverage gaps
+-------------
+A DOP sample (one time and one surface point) without a GDOP or an HDOP
+value is a coverage gap: fewer than four satellites are visible there, or
+the geometry is singular. constraints.max_coverage_gap
+sets how gaps count:
+- null (the default): each gap sample counts as the penalty
+  (constraints.penalty) in the 3 sigma GDOP and HDOP, so one gap makes the
+  design infeasible. Together with constraints.max_satellites: 60, this is
+  the problem definition of the earlier runs, and the results are the same
+  bit for bit.
+- a fraction from 0 to below 1, for example 0.01: the GDOP and HDOP
+  objectives are mean + 3 std over the covered samples only, at most the
+  penalty (the penalty if no sample is covered), and a last
+  constraint g5 = gap fraction - max_coverage_gap is added. A failed
+  design counts as all gaps. A design without gaps has the same objectives in both modes
+  (unless its 3 sigma DOP is above the penalty). Near the edge of the
+  coverage, the covered mean + 3 std is often large, because the geometry
+  at some covered samples is nearly singular.
+This changes the problem, so do not change it in a run: --resume uses the
+setting stored with the run. evaluation.encode makes both forms from the
+same raw measurements, so the records in evaluations.jsonl of a run with
+one setting can be scored offline with the other. Each record has the
+session of main.py that wrote it (a start time and a process number), so
+the records of a generation that was evaluated again (after --resume) can
+be told apart; keep the last session of each generation.
+
+Settings stored with the run
+----------------------------
+A new run writes its settings to <generations dir>/settings.yaml before the
+first generation (config.dump_settings): the checked values, with absolute
+paths, the key schema_version and the source file as a comment. The worker
+processes then read that file, so a change to config.yaml during the run
+has no effect on it. If the folder already has a settings.yaml with other
+values, main.py stops with SettingsMismatchError and does not mix the two
+runs; with the same values, the file is kept. A new run also stops
+(RunExistsError) if the folder already has saved generations
+(evolution_N.npy): use --resume to continue that run, or another
+--generations-dir.
+
+The key schema_version changes when the layout of the file changes, or
+when the same settings give other objective values. Version 2 has the
+delta v with the turn of the line of apsides. Version 3 has the delta v
+as a rate in km/s per year, with the limits constraints.max_dv_per_year
+and results.max_dv_per_year (they were max_dv, in km/s for one run).
+Version 4 has the delta v without the common turn of the orbits about the
+lunar pole, and with the phase drift of each satellite (see "Station-keeping
+delta v" below). Version 5 has the delta v from a least-squares fit over
+all the samples, and delta_v.harmonics in place of
+delta_v.window_max_fraction. Version 6 has simulation.duration_days in
+days in place of simulation.duration in seconds; the objectives are the
+same, so main.py converts a version 5 file when it reads it. Version 7 has
+the hypervolume stop rule in optimiser.termination (min_generations,
+window, hv_tol, max_generations, max_hours) in place of tol, n_skip and
+period. The objectives are the same, so main.py converts a version 6 (or
+5) file: it removes the old keys and uses the default values of the new
+keys (see "When the run stops").
+main.py does not read a settings.yaml of another version, so a run of
+version 3 or 4 cannot resume: start it
+again. For a run
+stored with version 1 or 2, main.py --resume and dataPrep.py stop with
+OldDeltaVError: the delta v definition changed from km/s per run to km/s
+per year, so the generations of that run cannot be compared with new
+values. Start the run again. dataPrep.py stops for such a run also with
+--config FILE, because the dV values of the run are in km/s for the run
+and the per-year limit does not apply to them. A folder without
+settings.yaml (a run from before the settings were stored) cannot be
+checked; its dV values are in km/s for the run too.
+
+main.py --resume FILE uses the settings.yaml in the folder of FILE, not
+config.yaml. It prints each key that differs from config.yaml (or from the
+--config file) and continues with the stored values. If the run continues
+in another folder (--generations-dir), the stored settings are written
+there too, with optimiser.generations_dir set to the new folder. A run
+from before the settings were stored has no settings.yaml: main.py then
+gives a warning and uses the current settings. A resumed run must have the
+same number of constraints as the settings give (3, plus 1 for each of
+constraints.max_satellites, max_apoapsis and max_coverage_gap that is
+not null); if not, main.py stops before it simulates a design.
+
+dataPrep.py takes the constraint limits (constraints.max_gdop, max_hdop,
+max_satellites, max_apoapsis) from the settings.yaml of the generations folder, so that
+they are the limits of the run. --config FILE gives the limits of that
+file instead. The results section (max_dv_per_year, weights, theta)
+always comes from the current settings file.
+
+Prepare the results
+-------------------
+	$ uv run python dataPrep.py [--config FILE] [--generations-dir DIR] [--first N] [--last N] [--output FILE]
+
+This loads generations N = results.first_generation (6) up to the last saved
+one, keeps the designs within the constraint limits of the run
+(constraints.max_gdop, constraints.max_hdop, and
+constraints.max_satellites and max_apoapsis if they are not null, from
+settings.yaml in the generations folder, else from the settings file;
+see above) and within results.max_dv_per_year, removes duplicates,
+normalises the objectives once over all the kept designs and adds the PBI
+decomposition value "Decomp" with results.weights and results.theta
+(lower is better). The whole results section (max_dv_per_year, weights,
+theta) comes from the current settings file (config.yaml or --config FILE), not from the run. The
+default output is results.output (results/results.csv).
+
+Station-keeping delta v
+-----------------------
+The delta v objective compares the orbit of each satellite at the start
+and at the end of each run (dv.py). The osculating elements at one instant
+also contain oscillations that come back by themselves and need no burn:
+the short-period terms within each orbit and the long-period term of the
+Earth, at half a sidereal month (13.66 days). So each element of each
+satellite (a, the three components of the eccentricity vector, two angles
+of the orbit normal about its mean direction, and the phase along the
+orbit) is fitted over all the samples by least squares with
+  c0 + c1 tau + the sum of [a_w cos(w t) + b_w sin(w t)]
+where tau goes from -1 at the first to +1 at the last sample. The
+frequencies w are the half month and K harmonics of the Keplerian period
+of the initial orbit (K = delta_v.harmonics, 2 by default). The start and
+end orbits are c0 - c1 and c0 + c1: only the constant and the drift, at
+the first and the last sample time. Thus every design is compared over
+the same time, whatever its period, and the drift is not extended outside
+the run (the old means over a start and an end window were extended to
+the whole run, which doubled the rest of the oscillation).
+
+A term that the samples cannot resolve is not used (dv.fit_frequencies,
+dv.fit_columns): a period of two sample steps or less, a period longer
+than the run (the half month in a run of less than 13.66 days), a second
+column at the same frequency, and a term that makes the variance of the
+fitted drift more than 4 times that of a plain linear fit. The last rule
+removes the first harmonic of an orbit with a period of more than about 7
+days (a above about 36,000 km) in a 14-day run: it is too close to the
+half month. An oscillation with a period that is longer than the run
+cannot be told from a drift. A real-Orekit check of 28-day runs shows such
+a term near one month for eccentric orbits: each half of a 28-day run gives
+about the same rate per year as a 14-day run, but the whole run gives a
+lower rate.
+
+The eccentricity is fitted as a vector, so the model also sees a turn
+of the line of apsides. The start and end e are the lengths of the fitted
+vectors. The
+Earth turns the periapsis of a lunar orbit in the orbit plane: by some
+degrees in 14 days at a = 10,000 km, and by tens of degrees above about
+20,000 km. The cost to turn it back by the angle dw is
+2 sqrt(mu/p) e sin(dw/2), with p = a (1 - e^2) and the mean a and e of
+the start and the end orbit. This cost is added to the two burns for a,
+e and the plane, so the total is an upper limit. It is 0 for a circular
+orbit.
+
+The satellites of a design are compared with each other, not only each
+with its own start orbit. The Earth and the lunar J2 turn the nodes of all
+the planes about the lunar pole (the z axis of the Moon inertial frame).
+A turn of all the orbits together about the pole keeps the Walker pattern
+and the coverage, so no burn is needed for it. The model turns the end
+orbit of every satellite (its plane and its line of apsides) back about
+the pole by one common angle before it compares it with the start orbit.
+Every common angle is free, so the model uses the angle that gives the
+lowest total delta v (dv.best_common_turn: 0, the circular mean of the
+node changes and a grid of 5 deg are tried, and the best one is refined).
+The mean node change alone is not used, because the Earth also turns the
+lines of apsides. For an eccentric or a near-equatorial orbit that turn is
+often larger, so a turn by the mean node change added an apsidal cost to
+every satellite. The common turn can never give more delta v than no turn.
+The inclination changes, and the node and apsidal changes of each orbit
+relative to the others, still cost delta v. A satellite whose delta v is
+NaN is not used for the common turn or for the mean phase drift. In a
+design of one satellite the common turn and the mean phase drift are those
+of the satellite, so its node drift and its phase drift are free.
+
+The phase of each satellite along its orbit keeps it in its Walker slot.
+The model takes the phase L - (1 - cos i)(W - W0) (mean longitude L =
+W + w + M, node W) at each sample and fits it like the other elements. It
+then removes
+the nominal motion of the initial orbit, the move along the orbit that
+the common turn gives (turn cos i), and the mean drift of the
+constellation: a drift of all the satellites together keeps the slots.
+The rest, dlam, is moved back with two tangential burns in the time of the
+run (span): 2/3 a |dlam| / span. If the phase error grows at a constant
+rate, this cost for one run does not grow with the run, so its rate per
+year is smaller for a longer run.
+
+The objective is a rate in km/s per year, not the correction for one run.
+dv.station_keeping_dv divides the correction by the time span from the
+first to the last sample and multiplies it by one year (365.25 days).
+For a drift at a constant rate, a run of 28 days thus gives the same
+value as a run of 14 days, so constraints.max_dv_per_year and
+results.max_dv_per_year are equally strict for every
+simulation.duration_days. The defaults are 3.0 km/s per year for the
+optimiser and 1.0 km/s per year for dataPrep.py. In a run of 200
+designs, the designs below an apoapsis of 30,000 km had a median of 1.63
+and a 75th percentile of 2.59 km/s per year. (The old limits, 1.0 and
+0.1 km/s for a 14-day run, are 26.1 and 2.61 km/s per year; 26.1 removed
+no design.) The model puts every element back to its start value, so the
+values are an upper limit, larger than real lunar budgets. A satellite
+whose orbit is no longer a closed ellipse still gets the penalty
+(constraints.penalty), which is not scaled. The dV column of
+results.csv is in km/s per year too.
+
+Data files
+----------
+orekit-data.zip
+	Orekit data (time scales, Earth orientation, planetary ephemerides).
+
+data/grgm1200a_deg20.gfc, data/grgm1200a_deg10.gfc
+	Lunar gravity field GRGM1200A (Lemoine et al. 2014,
+	doi:10.1002/2014GL060027; NASA PDS data set GRAIL-L-LGRS-5-RDR-V1.0,
+	product gggrx_1200a_sha.tab), truncated to degree and order 20 (used,
+	gravity.file_pattern) and 10 (the first run), and converted to the
+	ICGEM format with tools/sha_to_icgem.py. The first 66 coefficients of
+	the two files are the same. The header of each file gives the source
+	URL and the details of the conversion. To make the degree 20 file again:
+	$ uv run python tools/sha_to_icgem.py gggrx_1200a_sha.tab -o data/grgm1200a_deg20.gfc \
+		--max-degree 20 --model-name GRGM1200A
+
+Tests
+-----
+From the repository folder:
+	$ uv run pytest
+The tests use fakes for Orekit and pymoo (tests/fakes/) and synthetic data,
+so they do not need a JVM. The tests that check the real data files of the
+repository (for example data/grgm1200a_deg20.gfc) are not part of the
+default run. To run them:
+	$ uv run pytest -m shipped_data
+The tests that need the real Orekit and a JVM (marker "orekit") are not
+part of the default run either. To run them:
+	$ uv run pytest -m orekit
+The tests that draw a PNG with progress.py need matplotlib. They are
+skipped without it. To run them:
+	$ uv run --group plot pytest
+tests/test_golden.py compares the results of the simulation (with the fake
+Orekit) and of the optimiser problem bit for bit with the values in
+tests/golden/golden.json. Make that file again only on purpose, when a
+change of the results is correct and intended:
+	$ uv run python tests/golden/make_golden.py
+The pytest settings are in pyproject.toml ([tool.pytest.ini_options]).

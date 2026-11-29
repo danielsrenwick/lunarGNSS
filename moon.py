@@ -1,54 +1,47 @@
-from numpy import arcsin
-from math import pi
-from scipy.constants import golden
-
-import orekit
-from org.orekit.bodies import OneAxisEllipsoid, CelestialBodyFactory, GeodeticPoint
-from org.orekit.utils import Constants
-from org.orekit.gnss import DOPComputer
+from config import settings
+import surface
 
 
 # defines a class to handle neccessary definition for the Moon
+# Orekit is imported inside __init__ and not at the top of the file, so
+# importing this module does not need (or start) the JVM; call
+# orekit_setup.init_orekit() before creating a moon object
+# flattening is moon.flattening of the settings file (None reads it here,
+# for old callers only)
 class moon:
-    def __init__(self):
+    def __init__(self, flattening=None):
+        from org.orekit.bodies import OneAxisEllipsoid, CelestialBodyFactory
+        from org.orekit.utils import Constants
+
         # creates a model of the Moon as a one axis ellipsoid
         # using Orekit to use for the gravitational model
         body = CelestialBodyFactory.getMoon()
         self.eqRadius = Constants.MOON_EQUATORIAL_RADIUS
-        flat = 0.0012
+        if flattening is None:
+            flattening = settings.moon.flattening
+        self.flattening = flattening
 
         self.inertialFrame = body.getInertiallyOrientedFrame()
         self.bodyFrame = body.getBodyOrientedFrame()
         self.mu = body.getGM()
-        self.oneAxisEllipsoid = OneAxisEllipsoid(self.eqRadius, flat,
+        self.oneAxisEllipsoid = OneAxisEllipsoid(self.eqRadius,
+                                                 self.flattening,
                                                  self.bodyFrame)
 
-    # function to create an array of latitudes and longitudes to
-    # define the surface of the Moon with a given number of points
-    # It uses a fibonacci sphere method to ensure that they are
-    # more or less evenly spaced
-    def defineGroundstations(self, points, minElevation, alt):
-        self.stations = [0] * points
-        self.point = [0] * points
-        self.pos = [0] * points
-        self.frame = [0] * points
-
-        y = 0
-        ga = (2 - golden) * (2 * pi)
-
-        for x in range(points):
-            lat = float(arcsin(-1 + (2 * x) / (points + 1)))
-            long = float(x * ga)
-            while long > pi:
-                long -= 2 * pi
-            # defines an Orekit DOPComputer at each point to
-            # facilitate the calculate of dop later
-            self.stations[y] = DOPComputer.create(
-                self.oneAxisEllipsoid, GeodeticPoint(lat, long, alt))
-
-            self.stations[y].withMinElevation(minElevation)
-
-            self.pos[y] = self.oneAxisEllipsoid.transform(
-                GeodeticPoint(lat, long, alt))
-
-            y += 1
+    # defines the points on the lunar surface at which the dilution of
+    # precision is calculated. The points come from a Fibonacci sphere, so
+    # they are more or less evenly spaced (see surface.py)
+    # Sets, all in the Moon body frame (self.bodyFrame):
+    #   stationLat, stationLon  geodetic latitude and longitude (rad), (P,)
+    #   stationPos              position of each point in metres, (P, 3)
+    #   stationEnu              local east, north and up unit vectors of
+    #                           each point, (P, 3, 3)
+    # The old version built an Orekit DOPComputer for each point. Its
+    # withMinElevation() returns a NEW computer, and the result was
+    # discarded, so the 10 deg elevation mask was never applied. The DOP is
+    # now calculated in numpy (dop.py) with simulation.min_elevation_deg
+    def defineGroundstations(self, points, alt):
+        self.stationLat, self.stationLon = surface.fibonacci_points(points)
+        self.stationPos, self.stationEnu = surface.station_geometry(
+            self.stationLat, self.stationLon, alt, self.eqRadius,
+            self.flattening)

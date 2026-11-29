@@ -1,0 +1,314 @@
+# Settings of the lunar GNSS constellation optimiser.
+#
+# config.py reads this file when Python first imports "config", and checks
+# every value with pydantic: an unknown key, a wrong type or a value out of
+# range stops the program with an error that names the setting.
+#
+# To use another file, give its path in the environment variable
+# LUNARGNSS_CONFIG, or use "python main.py --config FILE" (also for
+# dataPrep.py). The worker processes then read the same file.
+#
+# A relative path in this file is relative to the folder of this file.
+# Units: seconds, metres, kilograms and degrees, unless a key says otherwise.
+
+# ---------------------------------------------------------------------------
+# Simulation of each design
+# ---------------------------------------------------------------------------
+simulation:
+  # time between DOP samples (the integrator chooses its own steps)
+  step_size: 900.0
+  # simulated time of each design, in DAYS (converted to seconds in the
+  # code). The DOP is sampled at 0, step_size, 2 * step_size, ... seconds
+  # below this time, and the station-keeping delta v is the drift of the
+  # elements over this time (then scaled to one year). It must be at least
+  # 2 * step_size. A longer time costs proportionally more simulation time
+  # per design. One sidereal month is about 27.3 days: 28 separates the
+  # monthly Earth-driven variation from the drift better than 14.
+  # 54.643 is two lunar orbits (2 x 27.321661 days, the sidereal month):
+  # two full cycles of the pull of the Earth
+  duration_days: 54.643
+  # start date of each simulation (UTC)
+  initial_date: 2021-01-01T23:30:00Z
+  # number of sample times in each propagation chunk: all the satellites
+  # are propagated through one chunk before the next chunk starts, so that
+  # a crash stops the design early (see analysis.propagateConstellation).
+  # 96 samples of 900 s are one day. The integrator restarts once per chunk
+  propagation_chunk_samples: 96
+  # number of points used to sample the lunar surface
+  points: 500
+  # minimum elevation for a satellite to count as visible
+  min_elevation_deg: 10.0
+  # altitude of the surface sample points
+  station_altitude: 0.0
+
+moon:
+  # flattening of the lunar ellipsoid
+  flattening: 0.0012
+
+# station-keeping delta v: each element of each satellite is fitted over all
+# the samples with a constant, a linear drift, `harmonics` harmonics of the
+# orbital period and the half-month term of the Earth (13.66 days). Only the
+# constant and the drift give the start and the end orbit; the periodic
+# terms come back by themselves. A term that the samples cannot resolve (a
+# period of two steps or less, or longer than the run) or that makes the
+# fitted drift too uncertain is not used (dv.py).
+# The delta v includes the cost to turn the line of apsides back (dv.py).
+# A turn of all the orbits together about the lunar pole costs nothing,
+# because it keeps the Walker pattern. The drift of each satellite
+# along its orbit relative to the others (out of its Walker slot) has a
+# cost. The delta v is a rate in km/s per year: the correction for the run,
+# divided by the run time and multiplied by one year
+delta_v:
+  harmonics: 2
+
+# ---------------------------------------------------------------------------
+# Satellite: a 12U CubeSat, 226.3 x 226.3 x 366.0 mm (the 12U envelope of
+# the CubeSat Design Specification), without deployable solar panels
+# ---------------------------------------------------------------------------
+satellite:
+  # kg, the largest mass of a 12U CubeSat in the CubeSat Design
+  # Specification
+  mass: 24.0
+  # true: include the solar radiation pressure. For this CubeSat it is
+  # about 4000 times smaller than the tidal pull of the Earth at
+  # a = 10,000 km. In a real Orekit run of 40 designs, false (no pressure)
+  # changed the objectives by a median of 1e-5 to 1e-4 (at most 1.6 %, the
+  # GDoP of one design), gave the same failed designs, and took 27 % less
+  # time (27.3 s against 37.3 s). false is good for a fast search; use
+  # true for the final results. srp_area and srp_cr are not used if false
+  srp: true
+  # m^2, cross-section for solar radiation pressure. The model is a
+  # sphere ("cannonball"): one area for every attitude. For a convex body
+  # at a random attitude, the mean projected area is one quarter of its
+  # surface (Cauchy's formula): the box has 2 * 0.2263 * 0.2263
+  # + 4 * 0.2263 * 0.366 = 0.4337 m^2, and 0.4337 / 4 = 0.1084 m^2. (The
+  # largest face is 0.0828 m^2.) Add the area of deployable solar panels
+  # if the satellite has them
+  srp_area: 0.1084
+  # radiation pressure coefficient (1 for a black body, 2 for a mirror)
+  srp_cr: 1.8
+
+# ---------------------------------------------------------------------------
+# Integrator (adaptive Dormand-Prince 8(5,3))
+# ---------------------------------------------------------------------------
+integrator:
+  # position tolerance used to derive the integrator tolerances
+  position_tolerance: 1.0
+  min_step: 1.0e-3
+  # a larger maximum step lost up to 91 km on an eccentric orbit
+  max_step: 900.0
+
+# ---------------------------------------------------------------------------
+# Event detectors
+# ---------------------------------------------------------------------------
+events:
+  # eclipse detection of the solar radiation pressure model: the longest
+  # time between two checks for an eclipse boundary, and the time accuracy
+  # of each boundary. The Orekit defaults (60 s and 1e-7 s) used half of the
+  # propagation time. With 900 s (the maximum integrator step), the
+  # boundaries are checked at every step; only an eclipse shorter than one
+  # step can be missed, and the integrator error control still sees it. The
+  # objectives changed by less than 1e-7
+  eclipse_max_check: 900.0
+  eclipse_threshold: 1.0e-3
+  # maximum number of iterations to find an eclipse boundary (Orekit default)
+  eclipse_max_iterations: 100
+  # crash detector (orekit_setup.make_crash_detector): the shortest time
+  # between two checks, and the time accuracy of the crash date
+  crash_min_check: 1.0
+  crash_threshold: 1.0e-3
+
+# ---------------------------------------------------------------------------
+# Lunar gravity field and Orekit data
+# ---------------------------------------------------------------------------
+gravity:
+  # degree 20: the orbits down to optimiser.bounds.a = 3500 km (1760 km
+  # altitude) need more terms than degree 10 (data/README.md)
+  degree: 20
+  order: 20
+  # folder that holds the lunar gravity field file (ICGEM format)
+  data_dir: data
+  # regular expression for the lunar gravity field file name
+  file_pattern: '^grgm1200a_deg20\.gfc$'
+
+orekit:
+  # Orekit data archive (Earth orientation, ephemerides, time scales)
+  data_file: orekit-data.zip
+  # maximum Java heap of each worker process (-Xmx); null for no limit
+  jvm_max_heap: 2048m
+
+# ---------------------------------------------------------------------------
+# Penalties and constraints
+# ---------------------------------------------------------------------------
+constraints:
+  # value used for a DOP sample with fewer than four visible satellites, and
+  # for every objective of a design whose simulation fails
+  penalty: 1.0e6
+  # largest number of satellites of a feasible design.
+  #   a whole number (default 60, as in the original runs): constraint
+  #     g1 = satellites - max_satellites, so a larger design is simulated
+  #     but infeasible.
+  #   null: no limit. Every design is simulated and can be feasible,
+  #     whatever its number of satellites. The number of satellites is
+  #     still the 4th objective, so the optimiser prefers fewer
+  #     satellites. There is no constraint g1.
+  # 120: in the first run (limit 60), GDoP still decreased above 60
+  # satellites (1.67 at 60, 1.17 at 100)
+  max_satellites: 120
+  max_gdop: 10.0
+  # HDoP is never larger than GDoP, so a limit of 10 never acted. In a run
+  # of 200 designs, 26 of the 27 designs with GDoP <= 10 (and an apoapsis
+  # below 30,000 km) had HDoP <= 2.7, and one had 8.2
+  max_hdop: 4.0
+  # limit of the mean station-keeping delta v rate, in km/s per year. The
+  # delta v is the correction for the run divided by the run time and
+  # multiplied by one year (365.25 days), so the limit does not change with
+  # simulation.duration_days. The model puts every element back to its
+  # start value, so the values are an upper limit, larger than real lunar
+  # budgets (tens to hundreds of m/s per year). In a run of 200 designs,
+  # the designs below an apoapsis of 30,000 km had 0.42 / 0.77 / 1.63 /
+  # 2.59 / 3.58 km/s per year at the 10th / 25th / 50th / 75th / 90th
+  # percentiles. 3.0 removes the worst fifth. (The limit of the original
+  # runs, 1.0 km/s for 14 days, is 26.1 km/s per year and removed nothing)
+  # 1.5: results.max_dv_per_year keeps only designs below 1.0, so 3.0 sent
+  # the search to designs that the results discard. 1.5 leaves a margin
+  # for the crossover
+  max_dv_per_year: 1.5
+  # largest permitted fraction of the (time, surface point) DOP samples
+  # without a GDoP or HDoP value (coverage gaps: fewer than four visible
+  # satellites, or a singular geometry).
+  #   null (default): no gap is permitted in the old way: each gap sample
+  #     counts as the penalty in the 3 sigma GDoP and HDoP. With
+  #     max_satellites: 60, this keeps the problem definition of the earlier
+  #     runs, and the results are the same bit for bit.
+  #   a fraction from 0 to below 1, for example 0.01: the GDoP and HDoP
+  #     objectives are mean + 3 std over the covered samples only, at
+  #     most the penalty (the penalty if no sample is covered), and a last
+  #     constraint g5 = gap fraction - max_coverage_gap is added. This is a
+  #     different problem: a run must keep the same setting (--resume uses
+  #     the settings stored with the run)
+  max_coverage_gap: null
+  # largest apoapsis radius a * (1 + e) of a feasible design, in km.
+  #   null: no limit (the original problem).
+  #   a radius, for example 30000.0: constraint
+  #     a * (1 + e) / max_apoapsis - 1, after the delta v constraint. The
+  #     design is simulated all the same. The Hill sphere of the Moon has a
+  #     radius of about 60,000 km; above about half of it, the pull of the
+  #     Earth makes most orbits fail or escape. In a run of 200 designs, no
+  #     design below 25,000 km failed, 2 of 40 from 25,000 to 35,000 km
+  #     failed, and 64 of 102 above 35,000 km failed. 30,000 km is half of
+  #     the Hill sphere
+  max_apoapsis: 30000.0
+
+# ---------------------------------------------------------------------------
+# Optimiser (CTAEA, pymoo 0.6)
+# ---------------------------------------------------------------------------
+optimiser:
+  # number of designs in each generation, and number of reference directions
+  population_size: 200
+  # pymoo 0.6 always calculates the energy directions with the random seed
+  # 1, whatever seed is given here
+  reference_directions:
+    method: energy
+    seed: 1
+  # random seed of the optimiser (sampling, crossover, mutation and
+  # selection). The first run used 1. Another seed shows whether the
+  # front of a run is reproducible
+  seed: 2
+  # range of each design variable [lower, upper]
+  bounds:
+    a: [3500.0, 22000.0]    # semi-major axis, km. In the first run, 30 of
+                            # 186 front designs were below 5500 km and no
+                            # report design was above 19211 km
+    e: [0.0, 0.5]           # eccentricity
+    i: [0.0, 90.0]          # inclination, deg
+    aop: [0.0, 360.0]       # argument of periapsis, deg
+    s: [3, 12]              # satellites per plane (whole number); 12 x 12
+    p: [3, 12]              # planes (whole number)     = 144 > max_satellites
+    f: [0.0, 1.0]           # Walker phasing as a fraction (constellation.py)
+  # the float operators see s and p in bounds that are this much wider at
+  # each end, as pymoo 0.4 did, so that after rounding every whole number
+  # in the range is equally likely
+  integer_margin: 0.5
+  # SBX crossover. n_offsprings = 2 is the SBX default that the original
+  # runs used (the default crossover of CTAEA has 1)
+  crossover:
+    prob: 0.9
+    eta: 5.0
+    n_offsprings: 2
+  # polynomial mutation. prob = 1.0 mutates every offspring, as pymoo 0.4
+  # did (the pymoo 0.6 default is 0.9)
+  mutation:
+    prob: 1.0
+    eta: 10.0
+  # when the run stops (main.HypervolumeTermination). After each
+  # generation, main.py calculates the hypervolume of the feasible designs
+  # in a fixed box: from 0 (GDoP, HDoP, delta v) and the smallest number of
+  # satellites (s * p of the lower bounds) to the constraint limits
+  # (max_gdop, max_hdop, max_dv_per_year, and max_satellites, or s * p of
+  # the upper bounds when max_satellites is null). The box has the volume
+  # 1. Each generation adds one line to <generations dir>/progress.jsonl.
+  # The run stops at the first of these:
+  #   - from generation min_generations, the relative gain of the
+  #     hypervolume over the last "window" generations,
+  #     (now - before) / now, is less than hv_tol
+  #   - generation max_generations
+  #   - max_hours hours in this process (null: no limit). The clock starts
+  #     again on --resume
+  # The old rule (tol 1e-3, n_skip 4, period 30, pymoo RobustTermination)
+  # almost never stopped. Its change was the largest of the shift of the
+  # ideal point, the shift of the nadir point and the IGD between two
+  # fronts, each relative to the range of the front, which also moves. The
+  # run stopped only when this change stayed at 1e-3 or less for 30
+  # generations in sequence. The ideal point or the nadir point moves by
+  # more than 1e-3 of the range when one design at the edge of the front
+  # changes, and with 200 designs and four objectives this occurs in
+  # almost every generation
+  termination:
+    min_generations: 30
+    window: 20
+    hv_tol: 0.005
+    max_generations: 300
+    max_hours: null
+  # folder for the saved optimiser state of each generation. main.py also
+  # stores the settings of the run there (settings.yaml), and --resume
+  # uses those settings, not this file
+  generations_dir: generations
+
+# ---------------------------------------------------------------------------
+# Worker processes
+# ---------------------------------------------------------------------------
+parallel:
+  # number of worker processes; each worker runs its own JVM. Use the number
+  # of physical CPU cores: on an 8 core, 16 thread CPU, 8, 16 and 24 workers
+  # simulated the same number of designs per minute
+  cpus: 16
+  # number of designs each worker simulates before it is replaced; null
+  # reuses the workers for the whole run (the JVM heap limit bounds memory)
+  max_tasks_per_child: null
+  # number of times a design is sent again after its worker stopped (the
+  # JVM can crash with a SIGSEGV in JPype). After that, the design is a
+  # "worker_crash" failure (infeasible) and the run continues
+  retries: 2
+  # maximum minutes for one design; the worker is stopped and the design is
+  # sent again. null: no limit
+  timeout_minutes: null
+
+# ---------------------------------------------------------------------------
+# Post-processing (dataPrep.py)
+# ---------------------------------------------------------------------------
+results:
+  # ignore the first generations, as the population is still mostly random
+  first_generation: 6
+  # filter on the delta v rate in km/s per year, deliberately tighter than
+  # the optimiser constraint (3.0): about the best third of the designs of
+  # a run of 200 (25th percentile 0.77, median 1.63 km/s per year)
+  max_dv_per_year: 1.0
+  # weights for the relative impact of each objective (GDoP, HDoP, dV, T);
+  # all four count the same
+  weights: [0.25, 0.25, 0.25, 0.25]
+  # penalty factor of the PBI decomposition for the distance away from the
+  # weight vector
+  theta: 0.5
+  # default output file
+  output: results/results.csv
