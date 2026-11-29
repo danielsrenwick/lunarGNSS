@@ -1158,6 +1158,9 @@ notebook = [
     { name = "jupyter" },
     { name = "matplotlib" },
 ]
+plot = [
+    { name = "matplotlib" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1181,6 +1184,7 @@ notebook = [
     { name = "jupyter", specifier = ">=1.1" },
     { name = "matplotlib", specifier = ">=3.11" },
 ]
+plot = [{ name = "matplotlib", specifier = ">=3.11" }]
 
 [[package]]
 name = "markupsafe"

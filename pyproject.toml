@@ -53,6 +53,12 @@ notebook = [
     "jupyter>=1.1",
     "matplotlib>=3.11",
 ]
+# for progress.py (the PNG of the progress of a run):
+#   uv run --group plot python progress.py generations
+# main.py and its worker processes do not need it
+plot = [
+    "matplotlib>=3.11",
+]
 
 [tool.uv]
 # a folder of scripts, not a package: install the dependencies only
